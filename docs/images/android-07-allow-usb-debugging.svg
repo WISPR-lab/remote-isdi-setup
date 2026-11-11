@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="360" height="700" viewBox="0 0 360 700" role="img" aria-labelledby="t d" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Arial, sans-serif">
+<title id="t">Android pop-up: Allow USB debugging? Tap Allow, leave the box empty</title>
+<desc id="d">The Allow USB debugging? pop-up shows the computer's RSA key fingerprint. The Always allow from this computer box is empty and labelled Leave empty. The Allow button is circled in red.</desc>
+<rect width="360" height="700" fill="#ffffff"/>
+<rect x="10" y="10" width="340" height="608" rx="38" fill="#3a3f47"/>
+<rect x="22" y="34" width="316" height="572" rx="26" fill="#f6f8fa"/>
+<rect x="150" y="18" width="60" height="8" rx="4" fill="#5c636d"/>
+<text x="42" y="60" font-size="15" font-weight="bold" fill="#1f2328" text-anchor="start">9:41</text>
+<rect x="286" y="48" width="28" height="14" rx="3" fill="none" stroke="#1f2328" stroke-width="2"/>
+<rect x="288" y="50" width="18" height="10" fill="#1f2328"/>
+<rect x="315" y="52" width="3" height="6" fill="#1f2328"/>
+
+<rect x="22" y="34" width="316" height="572" rx="26" fill="#000" fill-opacity="0.45"/><rect x="38" y="130" width="284" height="400" rx="18" fill="#ffffff"/><text x="58" y="174" font-size="21" font-weight="bold" fill="#1f2328" text-anchor="start">Allow USB debugging?</text><text x="58" y="208" font-size="16" font-weight="normal" fill="#57606a" text-anchor="start">The computer's RSA key</text><text x="58" y="230" font-size="16" font-weight="normal" fill="#57606a" text-anchor="start">fingerprint is:</text><text x="58" y="258" font-size="16" font-weight="bold" fill="#1f2328" text-anchor="start">3A:9F:C1:07:5E:...:B2</text><rect x="58" y="288" width="24" height="24" rx="4" fill="#fff" stroke="#57606a" stroke-width="2.5"/><text x="94" y="299" font-size="16" font-weight="normal" fill="#1f2328" text-anchor="start">Always allow from</text><text x="94" y="319" font-size="16" font-weight="normal" fill="#1f2328" text-anchor="start">this computer</text><rect x="58" y="336" width="244" height="34" rx="8" fill="#fde7e7"/><text x="180.0" y="359" font-size="16" font-weight="bold" fill="#C62828" text-anchor="middle">✗ Leave this box EMPTY</text><text x="152" y="440" font-size="19" font-weight="normal" fill="#57606a" text-anchor="middle">Cancel</text><rect x="212" y="414" width="96" height="40" rx="20" fill="#1565C0"/><text x="260" y="440" font-size="19" font-weight="bold" fill="#fff" text-anchor="middle">Allow</text><ellipse cx="260" cy="434" rx="62" ry="32" fill="none" stroke="#C62828" stroke-width="4"/><circle cx="260" cy="496" r="22" fill="#1565C0" fill-opacity="0.15" stroke="#1565C0" stroke-width="2"/><circle cx="260" cy="496" r="9" fill="#1565C0"/>
+<text x="180.0" y="646" font-size="17" font-weight="bold" fill="#1f2328" text-anchor="middle">Tap Allow</text><text x="180.0" y="670" font-size="17" font-weight="normal" fill="#1f2328" text-anchor="middle">Do NOT tick “Always allow”.</text>
+</svg>

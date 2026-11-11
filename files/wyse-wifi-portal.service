@@ -1,0 +1,22 @@
+[Unit]
+Description=Wyse automatic Wi-Fi onboarding portal (Wyse-Setup hotspot)
+Documentation=file:///opt/wyse-setup/docs/technical-guide.md
+Wants=NetworkManager.service
+After=NetworkManager.service
+
+[Service]
+Type=simple
+Environment=WYSE_WIFI_IFACE=@WIFI_IFACE@
+# Seconds: retry saved Wi-Fi while the hotspot is idle / fall back to the hotspot
+# when Wi-Fi has had no Internet (0 = never). See the technical guide.
+Environment=WYSE_RETRY_SAVED_SECONDS=300
+Environment=WYSE_NO_INTERNET_SECONDS=900
+ExecStart=/usr/bin/python3 /opt/phone-gateway/wyse_wifi_portal.py
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,16 @@
+[Unit]
+Description=First boot of a Wyse restored from the golden image (new identity, grow disk)
+ConditionPathExists=/etc/wyse/firstboot-pending
+DefaultDependencies=no
+After=local-fs.target systemd-machine-id-commit.service
+Before=ssh.service ssh.socket tailscaled.service wyse-wifi-portal.service NetworkManager.service
+Wants=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/wyse-setup/files/wyse-firstboot
+RemainAfterExit=yes
+TimeoutStartSec=240
+
+[Install]
+WantedBy=multi-user.target

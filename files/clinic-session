@@ -1,0 +1,60 @@
+#!/bin/bash
+# clinic-session: start ISDi for a consultation and print the link to open.
+# Run it as the clinic account after logging in over Tailscale SSH:
+#     ssh clinic@<box>.<tailnet>.ts.net
+#     clinic-session
+# Stop with Ctrl-C (or "Close App and End Session" in ISDi).
+set -u
+PORT=6200
+if [[ ${1:-} == -h || ${1:-} == --help ]]; then sed -n 2,6p "$0" | sed 's/^# \{0,1\}//'; exit 0; fi
+if (exec 3<>/dev/tcp/127.0.0.1/$PORT) 2>/dev/null; then
+  echo "ISDi is already running on this box (another consultant's session?)."
+  echo "Ask them to end it, or an admin can see who: sudo ss -ltnp 'sport = :$PORT'"
+  exit 1
+fi
+command -v isdi >/dev/null || { echo "isdi is not installed. Ask an admin to run: sudo /opt/wyse-setup/setup-wyse.sh --only apps"; exit 1; }
+
+dns=$(tailscale status --json 2>/dev/null | python3 -c 'import json,sys; print((json.load(sys.stdin).get("Self") or {}).get("DNSName","").rstrip("."))' 2>/dev/null)
+token=$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')
+export ISDI_ACCESS_TOKEN=$token   # only this process (and root) can read it
+
+echo
+echo "Phones plugged in right now:"
+found=0
+while read -r serial state; do
+  [[ -n $serial ]] || continue; found=1
+  case $state in
+    device) echo "  Android $serial: ready" ;;
+    unauthorized) echo "  Android $serial: waiting. Unlock the phone and tap Allow on 'Allow USB debugging?'" ;;
+    *) echo "  Android $serial: $state" ;;
+  esac
+done < <(adb devices 2>/dev/null | tail -n +2)
+while read -r udid; do
+  [[ -n $udid ]] || continue; found=1
+  echo "  iPhone $udid (if ISDi can't read it: unlock it and tap Trust)"
+done < <(idevice_id -l 2>/dev/null)
+((found)) || echo "  none yet. That's fine: plug the phone in any time, then press Scan in ISDi."
+echo
+echo "================================================================================"
+if [[ -n $dns ]]; then
+  echo "  Open this link in your browser (you must be signed in to Tailscale):"
+  echo
+  echo "     https://$dns/?token=$token"
+else
+  echo "  Tailscale is not connected, so remote access won't work. Run wyse-doctor."
+  echo "  Local link (on this box only): http://127.0.0.1:$PORT/?token=$token"
+fi
+echo
+echo "  The link works until ISDi stops. Don't share it outside the consultation."
+echo "  If this SSH connection drops, ISDi stops. Tip: run 'tmux' first, then clinic-session."
+echo "================================================================================"
+echo
+cleanup() {
+  echo
+  echo "Session ended. Before the client leaves, remove this box's access from the phone:"
+  echo "  Android: Settings > Developer options > Revoke USB debugging authorizations; USB debugging off"
+  echo "  iPhone:  Settings > General > Transfer or Reset iPhone > Reset > Reset Location & Privacy;"
+  echo "           Developer Mode off (Settings > Privacy & Security > Developer Mode)"
+}
+trap cleanup EXIT
+isdi run --no-browser --port "$PORT"

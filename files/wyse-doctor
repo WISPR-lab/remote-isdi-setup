@@ -1,0 +1,208 @@
+#!/bin/bash
+# wyse-doctor: health check for an ISDi clinic box. Safe to run any time, by anyone;
+# run with sudo for the full picture.
+#   wyse-doctor            full report
+#   wyse-doctor --brief    only problems and a one-line summary per section
+#   wyse-doctor --share    full report with addresses/serials masked, for pasting
+# shellcheck disable=SC2154  # ts_* variables are set by eval of a Python helper
+set -u
+BRIEF=0 SHARE=0
+for a; do case $a in --brief) BRIEF=1 ;; --share) SHARE=1 ;; -h|--help) sed -n 2,6p "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac; done
+CONF=/etc/wyse/wyse.conf
+WIFI_IFACE=mlan0 HOTSPOT_SSID=Wyse-Setup CLINIC_USER=clinic
+# shellcheck disable=SC1090
+[[ -r $CONF ]] && . "$CONF" 2>/dev/null
+ROOT=0; ((EUID == 0)) && ROOT=1
+FAILS=0 WARNS=0
+if [[ -t 1 ]]; then G=$'\e[32m' Y=$'\e[33m' R=$'\e[31m' B=$'\e[1m' N=$'\e[0m'; else G='' Y='' R='' B='' N=''; fi
+mask() { if ((SHARE)); then sed -E 's/([0-9]{1,3}\.){3}[0-9]{1,3}/x.x.x.x/g; s/[0-9a-f]{8}-?[0-9a-f]{16,}/<udid>/gI; s/token=[^ ]*/token=<hidden>/g'; else cat; fi; }
+section() { printf '\n%s%s%s\n' "$B" "$1" "$N"; }
+pass() { ((BRIEF)) || printf '  %s✓%s %s\n' "$G" "$N" "$*" | mask; }
+warn() { WARNS=$((WARNS+1)); printf '  %s!%s %s\n' "$Y" "$N" "$*" | mask; }
+fail() { FAILS=$((FAILS+1)); printf '  %s✗%s %s\n' "$R" "$N" "$*" | mask; }
+info() { ((BRIEF)) || printf '    %s\n' "$*" | mask; }
+fix()  { printf '    %s→ %s%s\n' "$Y" "$*" "$N"; }
+
+printf '%swyse-doctor on %s, %s%s\n' "$B" "$(hostname)" "$(date '+%Y-%m-%d %H:%M %Z')" "$N"
+((ROOT)) || echo "(not root: some checks are skipped. For everything: sudo wyse-doctor)"
+
+# ------------------------------------------------------------------ system
+section "System"
+pass "$(. /etc/os-release; echo "$PRETTY_NAME"), kernel $(uname -r), up $(uptime -p | sed 's/up //')"
+[[ -r /etc/wyse/setup-version ]] && info "setup kit $(cat /etc/wyse/setup-version)"
+free_mb=$(df -Pm / | awk 'NR==2{print $4}')
+if ((free_mb < 300)); then fail "Only ${free_mb} MB free on the eMMC"; fix "sudo apt-get clean; sudo journalctl --vacuum-size=30M; sudo apt-get autoremove --purge"
+elif ((free_mb < 800)); then warn "${free_mb} MB free on the eMMC (low)"
+else pass "${free_mb} MB free on the eMMC"; fi
+mem_avail=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)
+((mem_avail < 200)) && warn "Only ${mem_avail} MB memory available" || pass "${mem_avail} MB memory available"
+t=$(cat /sys/class/thermal/thermal_zone*/temp 2>/dev/null | awk '$1>1000 && $1<130000 && $1>m{m=$1} END{print int(m/1000)}')
+if [[ -n $t && $t -gt 0 ]]; then
+  ((t > 85)) && warn "CPU temperature ${t}°C (hot: is the box covered or in the sun?)" || info "CPU ${t}°C"
+fi
+if [[ $(timedatectl show -p NTPSynchronized --value 2>/dev/null) == yes ]]; then pass "Clock synchronised"
+elif (( $(cut -d. -f1 /proc/uptime) < 600 )); then info "clock not synchronised yet (just booted)"
+else warn "Clock not synchronised (TLS and Tailscale can fail if the time is wrong)"; fi
+if [[ -e /var/run/reboot-required ]]; then warn "Security updates are waiting for a reboot"; fix "Reboot when no consultation is running: sudo reboot"; fi
+if ((ROOT)); then
+  img=/boot/initrd.img
+  if lsinitrd "$img" 2>/dev/null | grep -Eq 'mmc_block|sdhci'; then pass "Boot image has the eMMC drivers"
+  else fail "Boot image lacks the eMMC drivers: the box may NOT boot after a restart"; fix "sudo /opt/wyse-setup/setup-wyse.sh --only boot   (before any reboot)"; fi
+fi
+
+# ------------------------------------------------------------------ network
+section "Network"
+if ! systemctl is-active -q NetworkManager; then fail "NetworkManager is not running"; fix "sudo systemctl restart NetworkManager"; fi
+wstate=$(nmcli -t -f DEVICE,STATE,CONNECTION device status 2>/dev/null | awk -F: -v d="$WIFI_IFACE" '$1==d{print $2":"$3}')
+wconn=${wstate#*:}; wstate=${wstate%%:*}
+eth=$(nmcli -t -f TYPE,STATE,CONNECTION device status 2>/dev/null | awk -F: '$1=="ethernet" && $2=="connected"{print $3}')
+[[ -n $eth ]] && pass "Ethernet connected ($eth)"
+case $wstate in
+  "") fail "Wi-Fi device $WIFI_IFACE not found"; fix "Check: lsmod | grep mwifiex; dmesg | grep -i mwifiex. A cold boot (unplug power 10 s) often helps." ;;
+  unmanaged) fail "NetworkManager doesn't manage $WIFI_IFACE, so the setup hotspot can't work"; fix "sudo /opt/wyse-setup/setup-wyse.sh --only network" ;;
+  connected)
+    if [[ $wconn == wyse-setup ]]; then
+      warn "Setup hotspot is ON ('$HOTSPOT_SSID'): the box has no working Wi-Fi network"
+      fix "Someone near the box: join '$HOTSPOT_SSID' with a phone and pick the clinic Wi-Fi"
+    else
+      sig=$(nmcli -t -f IN-USE,SSID,SIGNAL device wifi list ifname "$WIFI_IFACE" --rescan no 2>/dev/null | awk -F: '$1=="*"{print $2" ("$3"%)"; exit}')
+      pass "Wi-Fi connected: profile $wconn, network ${sig:-?}"
+      s=${sig##*(}; s=${s%\%)}
+      [[ $s =~ ^[0-9]+$ ]] && ((s < 35)) && warn "Weak Wi-Fi signal ($s%): move the box closer to the router, or use Ethernet"
+    fi ;;
+  *) [[ -n $eth ]] || fail "Wi-Fi is $wstate and no Ethernet" ;;
+esac
+info "addresses: $(hostname -I 2>/dev/null)"
+gw=$(ip -4 route show default 2>/dev/null | awk '{print $3; exit}')
+if [[ -z $gw ]]; then [[ $wconn == wyse-setup ]] || fail "No default route (no network)"
+else
+  ping -c1 -W2 "$gw" >/dev/null 2>&1 && pass "Router $gw answers" || warn "Router $gw doesn't answer ping (some block it)"
+  if getent hosts pypi.org >/dev/null 2>&1; then pass "DNS works"; else fail "DNS lookups fail"; fi
+  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 http://connectivity-check.ubuntu.com./ 2>/dev/null)
+  case $code in
+    204) pass "Internet reachable" ;;
+    000) fail "No Internet (connection to the outside fails)"; fix "Is the clinic Wi-Fi a guest network with a 'click to accept' page? Use another network." ;;
+    *) warn "Internet check returned HTTP $code: a captive portal ('accept terms' page) is probably intercepting traffic" ;;
+  esac
+fi
+nm_conn=$(nmcli -t -f NAME,TYPE connection show 2>/dev/null | awk -F: '$2=="802-11-wireless" && $1!="wyse-setup"{print $1}' | paste -sd, -)
+info "saved Wi-Fi profiles: ${nm_conn:-none}"
+
+# ------------------------------------------------------------------ services
+section "Services"
+for s in wyse-wifi-portal ssh tailscaled NetworkManager; do
+  if systemctl is-active -q "$s"; then pass "$s running"
+  else fail "$s is $(systemctl is-active "$s" 2>/dev/null)"; fix "sudo systemctl restart $s; journalctl -u $s -n 50"; fi
+done
+systemctl is-enabled -q wyse-wifi-portal 2>/dev/null || warn "wyse-wifi-portal won't start at boot"
+if ((ROOT)); then
+  errs=$(journalctl -u wyse-wifi-portal --since -2h -p warning --no-pager -q 2>/dev/null | tail -5)
+  [[ -n $errs ]] && { warn "Recent portal warnings:"; info "$errs"; }
+fi
+
+# ------------------------------------------------------------------ tailscale
+section "Tailscale (remote access)"
+if ! command -v tailscale >/dev/null; then fail "Tailscale not installed"; fix "sudo /opt/wyse-setup/setup-wyse.sh --only tailscale"
+else
+  # One Python pass over Tailscale's JSON (no jq needed). Sets ts_st ts_dns ts_online
+  # ts_exp ts_s443 ts_s8443 ts_funnel.
+  eval "$( { tailscale status --json 2>/dev/null; echo; echo '@@'; tailscale serve status --json 2>/dev/null; } | python3 -c '
+import json, sys, shlex
+raw = sys.stdin.read().split("@@")
+try: st = json.loads(raw[0])
+except Exception: st = {}
+try: sv = json.loads(raw[1]) if raw[1].strip() else {}
+except Exception: sv = {}
+me = st.get("Self") or {}
+dns = (me.get("DNSName") or "").rstrip(".")
+web = sv.get("Web") or {}
+def proxy(port): return ((web.get(f"{dns}:{port}") or {}).get("Handlers") or {}).get("/", {}).get("Proxy", "")
+out = dict(st=st.get("BackendState", "?"), dns=dns, online=str(bool(me.get("Online"))).lower(),
+           exp=me.get("KeyExpiry") or "", s443=proxy(443), s8443=proxy(8443),
+           funnel=str(bool(sv.get("AllowFunnel"))).lower())
+for k, v in out.items(): print(f"ts_{k}={shlex.quote(str(v))}")
+' 2>/dev/null)"
+  st=${ts_st:-?} dns=${ts_dns:-}
+  case $st in
+    Running)
+      if [[ $ts_online == true ]]; then pass "Connected as $dns ($(tailscale ip -4 2>/dev/null))"
+      else warn "Logged in as $dns but not reaching Tailscale's servers (Internet/firewall?)"; fi
+      if [[ -n $ts_exp ]]; then
+        days=$(( ($(date -d "$ts_exp" +%s) - $(date +%s)) / 86400 ))
+        if ((days < 30)); then warn "Tailscale key expires in $days days: the box will drop off the tailnet"
+          fix "Admin console > Machines > $(hostname) > ... > Disable key expiry"
+        else info "Tailscale key expires in $days days (better: disable key expiry in the admin console)"; fi
+      else pass "Key expiry disabled"; fi
+      [[ $ts_s443 == http://127.0.0.1:6200 ]] && pass "https://$dns → ISDi" \
+        || { fail "tailscale serve for ISDi (443) missing"; fix "sudo /opt/wyse-setup/setup-wyse.sh --only tailscale"; }
+      [[ $ts_s8443 == http://127.0.0.1:6201 ]] && pass "https://$dns:8443 → PhoneView" \
+        || { fail "tailscale serve for PhoneView (8443) missing"; fix "sudo /opt/wyse-setup/setup-wyse.sh --only tailscale"; }
+      [[ $ts_funnel == true ]] && { fail "Tailscale FUNNEL is on: ISDi may be exposed to the Internet"; fix "sudo tailscale funnel reset"; }
+      [[ ${dns%%.*} == "$(hostname)" ]] || warn "Tailscale name '${dns%%.*}' differs from hostname '$(hostname)' (an old machine with this name exists in the tailnet?)"
+      ;;
+    NeedsLogin|NoState|Stopped) fail "Tailscale is $st: no remote access"; fix "sudo tailscale up --hostname=$(hostname)   (then approve the link)" ;;
+    *) fail "Tailscale state: $st"; fix "sudo systemctl restart tailscaled" ;;
+  esac
+fi
+
+# ------------------------------------------------------------------ apps
+section "ISDi and PhoneView"
+VENV=/opt/phone-gateway/venv
+if [[ -x $VENV/bin/python ]]; then
+  vers=$("$VENV/bin/python" - 2>&1 <<'EOF'
+import importlib.metadata as m
+print(", ".join(f"{d} {m.version(d)}" for d in ("isdi-scanner", "phoneview", "pymobiledevice3")))
+import isdi, phoneview, pymobiledevice3  # noqa
+EOF
+)
+  [[ $? -eq 0 ]] && pass "$vers" || { fail "Python apps broken: ${vers##*$'\n'}"; fix "sudo /opt/wyse-setup/setup-wyse.sh --only apps"; }
+else fail "ISDi is not installed ($VENV missing)"; fix "sudo /opt/wyse-setup/setup-wyse.sh --only apps"; fi
+for b in isdi phoneview clinic-session; do command -v $b >/dev/null || fail "'$b' command not on PATH"; done
+if (exec 3<>/dev/tcp/127.0.0.1/6200) 2>/dev/null; then info "ISDi is running now (a session is open)"; fi
+if (exec 3<>/dev/tcp/127.0.0.1/6201) 2>/dev/null; then info "PhoneView is running now"; fi
+if id "$CLINIC_USER" &>/dev/null; then
+  id -nG "$CLINIC_USER" | grep -qw plugdev && pass "$CLINIC_USER can use USB phones (plugdev)" || fail "$CLINIC_USER is not in plugdev (Android won't work)"
+  id -nG "$CLINIC_USER" | grep -qw sudo && warn "$CLINIC_USER has sudo; it should be a regular account"
+else warn "No '$CLINIC_USER' account"; fi
+
+# ------------------------------------------------------------------ phones
+section "Phones on USB"
+usb=$(lsusb 2>/dev/null | grep -Ei 'apple|google|samsung|xiaomi|motorola|oneplus|lg elec|htc|huawei|oppo|vivo|sony|nokia|android|pixel' )
+if [[ -z $usb ]]; then info "no phone plugged in"; else info "$usb"; fi
+if command -v adb >/dev/null; then
+  ad=$(timeout 10 adb devices 2>/dev/null | tail -n +2 | sed '/^$/d')
+  [[ -n $ad ]] && while read -r s st; do
+    case $st in
+      device) pass "Android $s ready" ;;
+      unauthorized) warn "Android $s: unlock the phone and tap Allow on 'Allow USB debugging?'" ;;
+      no*permissions*|*permission*) fail "Android $s: no USB permission"; fix "Replug the phone; check the user is in plugdev" ;;
+      *) warn "Android $s: $st" ;;
+    esac
+  done <<<"$ad"
+  [[ -z $ad ]] && grep -qiv apple <<<"$usb" && [[ -n $usb ]] && warn "A phone is plugged in but adb doesn't see it: is USB debugging on? Is the cable a data cable?"
+fi
+if command -v idevice_id >/dev/null; then
+  for u in $(timeout 10 idevice_id -l 2>/dev/null); do
+    if timeout 10 ideviceinfo -u "$u" -k ProductVersion >/tmp/.wd.$$ 2>&1; then pass "iPhone (iOS $(cat /tmp/.wd.$$)) paired and readable"
+    else warn "iPhone found but not readable: unlock it and tap Trust ($(head -c 120 /tmp/.wd.$$))"; fi
+    rm -f /tmp/.wd.$$
+  done
+  grep -qi apple <<<"$usb" && [[ -z $(timeout 10 idevice_id -l 2>/dev/null) ]] && warn "An Apple device is on USB but usbmuxd doesn't list it: replug; sudo systemctl restart usbmuxd"
+fi
+
+# ------------------------------------------------------------------ ssh
+section "SSH"
+if ((ROOT)); then
+  pa=$(sshd -T -C user=root,host=x,addr=192.168.1.50 2>/dev/null | awk '$1=="passwordauthentication"{print $2}')
+  pt=$(sshd -T -C user=root,host=x,addr=100.100.1.1 2>/dev/null | awk '$1=="passwordauthentication"{print $2}')
+  pass "Password login: over Tailscale=$pt, from the local network=$pa; root login: $(sshd -T 2>/dev/null | awk '$1=="permitrootlogin"{print $2}')"
+  ag=$(sshd -T 2>/dev/null | awk '$1=="allowgroups"{$1="";print}')
+  info "allowed groups:$ag (members: $(getent group wyse-ssh | cut -d: -f4))"
+fi
+
+# ------------------------------------------------------------------ summary
+echo
+if ((FAILS)); then printf '%s%d problem(s), %d warning(s).%s\n' "$R" "$FAILS" "$WARNS" "$N"; exit 1
+elif ((WARNS)); then printf '%sNo problems; %d warning(s).%s\n' "$Y" "$WARNS" "$N"
+else printf '%sAll good.%s\n' "$G" "$N"; fi
+exit 0

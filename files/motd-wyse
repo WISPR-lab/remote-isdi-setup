@@ -1,0 +1,12 @@
+#!/bin/sh
+# Login message for the clinic box (installed by setup-wyse.sh).
+name=$(tailscale status --json 2>/dev/null | python3 -c 'import json,sys; print((json.load(sys.stdin).get("Self") or {}).get("DNSName","").rstrip("."))' 2>/dev/null)
+cat <<MSG
+
+  ISDi clinic box $(hostname)${name:+  ($name)}
+  ---------------------------------------------------------------
+  clinic-session     start ISDi for a consultation and print the link
+  wyse-doctor        check Wi-Fi, Tailscale, USB phones and services
+  Guide: /opt/wyse-setup/docs/technical-guide.md
+
+MSG

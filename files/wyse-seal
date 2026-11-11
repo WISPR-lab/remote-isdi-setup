@@ -1,0 +1,100 @@
+#!/bin/bash
+# wyse-seal: prepare a configured box to be captured as a golden image (Clonezilla).
+# Removes everything that must be unique per box or must not leave the building,
+# arms the one-time first-boot service, then powers off. Run it right before capture.
+#
+#   sudo wyse-seal                 seal and power off
+#   sudo wyse-seal --keep-wifi     keep saved Wi-Fi networks (clones join them at first boot)
+#   sudo wyse-seal --reboot        reboot instead of power off (to test the first boot)
+#   sudo wyse-seal --keep-temp-access   keep the temporary 'claude-temp' SSH key/sudo rule
+#
+# Kept: the admin account and its SSH keys, installed software, settings in /etc/wyse.
+set -Eeuo pipefail
+KEEP_WIFI=0 AFTER=poweroff KEEP_TEMP=0 YES=0
+for a; do case $a in
+  --keep-wifi) KEEP_WIFI=1 ;; --reboot) AFTER=reboot ;; --no-poweroff) AFTER=none ;;
+  --keep-temp-access) KEEP_TEMP=1 ;; --yes) YES=1 ;;
+  -h|--help) sed -n 2,11p "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  *) echo "unknown option $a" >&2; exit 2 ;; esac; done
+((EUID == 0)) || { echo "Run with sudo" >&2; exit 1; }
+CONF=/etc/wyse/wyse.conf
+CLINIC_USER=clinic
+# shellcheck disable=SC1090
+[[ -r $CONF ]] && . "$CONF"
+
+if ((!YES)); then
+  echo "This erases this box's identity (SSH host keys, Tailscale login, phone pairings,"
+  echo "ISDi data, logs$( ((KEEP_WIFI)) || echo ", saved Wi-Fi") and the '$CLINIC_USER' password), then ${AFTER/none/stops}."
+  read -rp "Type SEAL to continue: " a; [[ $a == SEAL ]] || { echo "Cancelled."; exit 1; }
+fi
+say() { echo "  - $*"; }
+
+echo "Sealing $(hostname)..."
+systemctl stop wyse-wifi-portal 2>/dev/null || true
+
+# Tailscale: clones must enroll as new machines.
+if command -v tailscale >/dev/null; then
+  tailscale logout 2>/dev/null || true
+  systemctl stop tailscaled
+  rm -rf /var/lib/tailscale/*
+  say "Tailscale identity removed (enroll each clone with setup-wyse.sh)"
+fi
+
+# Per-machine identities.
+rm -f /etc/ssh/ssh_host_*
+: >/etc/machine-id
+rm -f /var/lib/dbus/machine-id
+ln -sf /etc/machine-id /var/lib/dbus/machine-id 2>/dev/null || true
+rm -f /etc/wyse/hotspot-uuid
+say "SSH host keys and machine-id cleared (regenerated at first boot)"
+
+# Phone trust and client data: never ship these.
+for h in /root /home/*; do
+  rm -rf "$h/.android/adbkey" "$h/.android/adbkey.pub" "$h/.pymobiledevice3" \
+         "$h/.local/share/isdi" "$h/.cache/isdi" "$h/.config/isdi" "$h/.cache/pymobiledevice3" \
+         "$h/.bash_history" "$h/.python_history" "$h/.lesshst" "$h/.wget-hsts"
+done
+rm -rf /var/lib/lockdown/* /tmp/* /var/tmp/* 2>/dev/null || true
+say "adb keys, iPhone pairing records, ISDi data and shell history removed"
+
+# Accounts: the clinic password is set per box (setup-wyse.sh asks for a new one).
+if id "$CLINIC_USER" &>/dev/null; then usermod -p '!' "$CLINIC_USER"; say "'$CLINIC_USER' password cleared"; fi
+rm -f /root/clinic-password.txt
+if ((!KEEP_TEMP)); then
+  sed -i '/claude-temp-wyse-setup/d' /home/*/.ssh/authorized_keys /root/.ssh/authorized_keys 2>/dev/null || true
+  rm -f /etc/sudoers.d/99-claude-temp
+  say "temporary setup SSH key and sudo rule removed"
+fi
+
+# Networks: the home/test Wi-Fi password should not travel to clinics.
+if ((!KEEP_WIFI)); then
+  for f in /etc/NetworkManager/system-connections/wyse-site*.nmconnection; do
+    [[ -e $f ]] && rm -f "$f"
+  done
+  say "saved Wi-Fi networks removed (clones start the setup hotspot)"
+fi
+rm -rf /var/lib/wyse-wifi-portal /var/backups/wyse-setup
+say "setup backups removed (they contain Wi-Fi passwords)"
+
+# Name: the first boot names each clone after its Dell service tag.
+sed -i -e "s/^WYSE_HOSTNAME=.*/WYSE_HOSTNAME=''/" -e "s/^HOTSPOT_SSID=.*/HOTSPOT_SSID=''/" "$CONF" 2>/dev/null || true
+hostnamectl set-hostname wyse-unsealed-image
+sed -i 's/^127\.0\.1\.1.*/127.0.1.1 wyse-unsealed-image/' /etc/hosts
+
+# Logs, caches, swap.
+apt-get clean
+rm -f /var/log/wyse-setup.log
+journalctl --rotate >/dev/null 2>&1 || true
+journalctl --vacuum-time=1s >/dev/null 2>&1 || true
+find /var/log -type f \( -name '*.gz' -o -name '*.[0-9]' -o -name '*.old' \) -delete
+find /var/log -type f -exec truncate -s 0 {} +
+if swapon --show=NAME --noheadings | grep -qx /swap.img; then swapoff /swap.img; fi
+rm -f /swap.img
+say "logs, apt cache and swap file removed (swap is recreated at first boot)"
+
+touch /etc/wyse/firstboot-pending
+systemctl enable -q wyse-firstboot.service
+sync; fstrim -av >/dev/null 2>&1 || true
+echo "Sealed. Used space: $(df -h / | awk 'NR==2{print $3}'). Capture this disk with Clonezilla now;"
+echo "do not boot it normally first (that would run the first-boot step on the master)."
+case $AFTER in poweroff) systemctl poweroff ;; reboot) systemctl reboot ;; esac

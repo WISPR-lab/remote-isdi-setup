@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="360" height="300" viewBox="0 0 360 300" role="img" aria-labelledby="t d" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Arial, sans-serif">
+<title id="t">Plug your phone into the clinic box with a data cable</title>
+<desc id="d">A phone on the left is joined by a USB data cable to a small clinic box on the right. A note says a charge-only cable will not work.</desc>
+<rect width="360" height="300" fill="#ffffff"/>
+<rect x="24" y="40" width="80" height="150" rx="14" fill="#3a3f47"/>
+<rect x="31" y="54" width="66" height="118" rx="8" fill="#f6f8fa"/>
+<text x="64" y="120" font-size="15" font-weight="bold" fill="#1f2328" text-anchor="middle">Phone</text>
+<path d="M64 190 C64 250 200 250 230 170" fill="none" stroke="#1f2328" stroke-width="5" stroke-linecap="round"/>
+<rect x="210" y="96" width="120" height="74" rx="10" fill="#d8dee4" stroke="#57606a" stroke-width="2"/>
+<rect x="224" y="150" width="20" height="8" rx="2" fill="#57606a"/>
+<circle cx="312" cy="112" r="5" fill="#2E7D32"/>
+<text x="270" y="136" font-size="16" font-weight="bold" fill="#1f2328" text-anchor="middle">Clinic box</text>
+<text x="180" y="30" font-size="19" font-weight="bold" fill="#1f2328" text-anchor="middle">Use a DATA cable</text>
+<text x="180" y="272" font-size="16" font-weight="normal" fill="#C62828" text-anchor="middle">Charge-only cables won't work.</text>
+<text x="180" y="294" font-size="15" font-weight="normal" fill="#57606a" text-anchor="middle">If nothing happens, try another cable.</text>
+</svg>
