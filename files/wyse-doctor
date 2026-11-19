@@ -9,7 +9,7 @@ set -u
 BRIEF=0 SHARE=0
 for a; do case $a in --brief) BRIEF=1 ;; --share) SHARE=1 ;; -h|--help) sed -n 2,6p "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac; done
 CONF=/etc/wyse/wyse.conf
-WIFI_IFACE=mlan0 HOTSPOT_SSID=Wyse-Setup CLINIC_USER=clinic
+WIFI_IFACE=auto HOTSPOT_SSID=Wyse-Setup CLINIC_USER=clinic
 # shellcheck disable=SC1090
 [[ -r $CONF ]] && . "$CONF" 2>/dev/null
 ROOT=0; ((EUID == 0)) && ROOT=1
@@ -53,12 +53,47 @@ fi
 # ------------------------------------------------------------------ network
 section "Network"
 if ! systemctl is-active -q NetworkManager; then fail "NetworkManager is not running"; fix "sudo systemctl restart NetworkManager"; fi
-wstate=$(nmcli -t -f DEVICE,STATE,CONNECTION device status 2>/dev/null | awk -F: -v d="$WIFI_IFACE" '$1==d{print $2":"$3}')
+# Wi-Fi interfaces: built-in mlan0 and/or USB adapters (wlx<MAC>). Use the configured one
+# if present, else a connected one, else the first (as the portal does).
+wifis=$(for d in /sys/class/net/*/wireless; do [[ -e $d ]] && basename "$(dirname "$d")"; done)
+for w in $wifis; do
+  drv=$(basename "$(readlink -f "/sys/class/net/$w/device/driver" 2>/dev/null)")
+  bus=built-in; [[ $(readlink -f "/sys/class/net/$w/device") == */usb* ]] && bus=USB
+  phy=$(cat "/sys/class/net/$w/phy80211/name" 2>/dev/null)
+  if iw phy "$phy" info 2>/dev/null | awk '/Supported interface modes/{f=1;next} f&&!/^[[:space:]]*\*/{f=0} f' | grep -q '\* AP$'; then
+    info "Wi-Fi $w: $drv, $bus, can run the setup hotspot"
+  else
+    warn "Wi-Fi $w ($drv, $bus) can't run a hotspot (no AP mode): the setup portal won't work on it"
+  fi
+done
+if [[ $WIFI_IFACE == auto || ! -e /sys/class/net/$WIFI_IFACE ]]; then
+  WIFI_IFACE=$(nmcli -t -f DEVICE,TYPE,STATE device status 2>/dev/null | awk -F: '$2=="wifi" && $3=="connected"{print $1; exit}')
+  [[ -n $WIFI_IFACE ]] || WIFI_IFACE=$(for w in $wifis; do [[ $(readlink -f "/sys/class/net/$w/device") == */usb* ]] && echo "1 $w" || echo "0 $w"; done | sort | awk 'NR==1{print $2}')
+fi
+wstate=$(nmcli -t -f DEVICE,STATE,CONNECTION device status 2>/dev/null | awk -F: -v d="$WIFI_IFACE" 'd!="" && $1==d{print $2":"$3}')
 wconn=${wstate#*:}; wstate=${wstate%%:*}
 eth=$(nmcli -t -f TYPE,STATE,CONNECTION device status 2>/dev/null | awk -F: '$1=="ethernet" && $2=="connected"{print $3}')
 [[ -n $eth ]] && pass "Ethernet connected ($eth)"
 case $wstate in
-  "") fail "Wi-Fi device $WIFI_IFACE not found"; fix "Check: lsmod | grep mwifiex; dmesg | grep -i mwifiex. A cold boot (unplug power 10 s) often helps." ;;
+  "")
+    if [[ -n $eth ]]; then warn "No Wi-Fi interface: fine while Ethernet works, but there is no setup hotspot if the cable is unplugged"
+    else fail "No Wi-Fi interface, so the setup hotspot can't start"; fi
+    # A USB Wi-Fi adapter plugged in but without an interface: driver or firmware missing.
+    usbwifi=$(lsusb 2>/dev/null | grep -iE 'wireless|wlan|802\.11|wi-?fi' | head -1)
+    # Built-in card: is it on the SDIO bus (Marvell = 0x02df)? Driver? Firmware?
+    card=$(grep -l 0x02df /sys/bus/sdio/devices/*/vendor 2>/dev/null | head -1)
+    if [[ -n $usbwifi ]]; then
+      fix "USB adapter seen but no interface (driver/firmware missing?): ${usbwifi#*ID }. Check: sudo dmesg | grep -iE 'usb|rtw|firmware' | tail"
+    elif [[ -z $card ]]; then
+      fix "No built-in Wi-Fi card (or BIOS F2 > Wireless > WLAN is off), and no USB Wi-Fi adapter. Plug in a supported USB adapter (e.g. Realtek 0bda:c811), or use Ethernet."
+    elif ! lsmod | grep -q '^mwifiex_sdio'; then
+      fix "Card present but driver not loaded: sudo modprobe mwifiex_sdio; sudo /opt/wyse-setup/setup-wyse.sh --only boot (loads it at every boot)"
+    elif ! compgen -G '/lib/firmware/mrvl/sd*' >/dev/null; then
+      fix "Driver loaded but no firmware: sudo apt install linux-firmware (over Ethernet), then reboot"
+    else
+      fix "Card, driver and firmware present but no interface: sudo dmesg | grep -i mwifiex. A cold boot (unplug power 10 s) often helps."
+    fi
+    rfkill list wlan 2>/dev/null | grep -qi 'blocked: yes' && fix "Wi-Fi is rfkill-blocked: sudo rfkill unblock wlan (hard block = BIOS setting)" ;;
   unmanaged) fail "NetworkManager doesn't manage $WIFI_IFACE, so the setup hotspot can't work"; fix "sudo /opt/wyse-setup/setup-wyse.sh --only network" ;;
   connected)
     if [[ $wconn == wyse-setup ]]; then

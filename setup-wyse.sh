@@ -36,7 +36,7 @@ SSH_PASSWORD_FROM=${SSH_PASSWORD_FROM:-}        # extra CIDRs, comma separated
 ISDI_SPEC=${ISDI_SPEC:-}                         # e.g. "==1.1.0"; empty = latest
 TS_AUTHKEY=${TS_AUTHKEY:-}
 TS_WAIT=${TS_WAIT:-600}
-WIFI_IFACE=${WIFI_IFACE:-}
+WIFI_IFACE=${WIFI_IFACE:-}                       # empty/auto = any Wi-Fi interface
 ONLY=() ; SKIP=() ; ASSUME_YES=0 ; NET_ROLLBACK_SECS=${NET_ROLLBACK_SECS:-150}
 
 usage() {
@@ -170,10 +170,27 @@ load_config() {
   fi
   : "${TIMEZONE:=${SAVED_TIMEZONE:-}}"
   : "${SSH_PASSWORD_FROM:=${SAVED_SSH_PASSWORD_FROM:-}}" "${ISDI_SPEC:=${SAVED_ISDI_SPEC:-}}"
-  : "${WIFI_IFACE:=${SAVED_WIFI_IFACE:-}}"
+  # WIFI_IFACE is not taken from the saved settings: "auto" finds mlan0 or a USB adapter.
   [[ -n ${SAVED_ADMIN_USER:-} && ( -z $ADMIN_USER || $ADMIN_USER == root ) ]] && ADMIN_USER=$SAVED_ADMIN_USER
   [[ $HOTSPOT_PASSWORD == __unset__ && -n ${SAVED_HOTSPOT_PASSWORD+x} ]] && HOTSPOT_PASSWORD=$SAVED_HOTSPOT_PASSWORD
   return 0
+}
+
+# Wi-Fi interfaces present right now (built-in mlan0 and/or USB adapters).
+wifi_ifaces() {
+  local d
+  for d in /sys/class/net/*/wireless; do [[ -e $d ]] && basename "$(dirname "$d")"; done
+}
+wifi_desc() {   # "driver rtw88_8821cu, USB, hotspot capable"
+  local dev=$1 drv phy bus=built-in ap="NO hotspot (AP) mode"
+  drv=$(basename "$(readlink -f "/sys/class/net/$dev/device/driver" 2>/dev/null)" 2>/dev/null)
+  [[ $(readlink -f "/sys/class/net/$dev/device" 2>/dev/null) == */usb* ]] && bus=USB
+  phy=$(cat "/sys/class/net/$dev/phy80211/name" 2>/dev/null)
+  if [[ -n $phy ]] && iw phy "$phy" info 2>/dev/null \
+       | awk '/Supported interface modes/{f=1;next} f&&!/^[[:space:]]*\*/{f=0} f' | grep -q '\* AP$'; then
+    ap="hotspot capable"
+  fi
+  echo "driver ${drv:-?}, $bus, $ap"
 }
 
 # ================================================================ phases
@@ -200,11 +217,17 @@ phase_preflight() {
   if [[ -n $HOTSPOT_PASSWORD ]] && (( ${#HOTSPOT_PASSWORD} < 8 || ${#HOTSPOT_PASSWORD} > 63 )); then
     die "--hotspot-password must be 8-63 characters, or empty for an open hotspot"
   fi
-  if [[ -z $WIFI_IFACE ]]; then
-    WIFI_IFACE=$(iw dev 2>/dev/null | awk '$1=="Interface"{print $2; exit}')
-    WIFI_IFACE=${WIFI_IFACE:-mlan0}
+  [[ -n $WIFI_IFACE ]] || WIFI_IFACE=auto
+  local w found=0
+  for w in $(wifi_ifaces); do
+    found=1
+    say "   Wi-Fi interface $w: $(wifi_desc "$w")"
+  done
+  if ((!found)); then
+    warn "No Wi-Fi interface: the box works over Ethernet, but has no setup hotspot. Plug in a supported USB Wi-Fi adapter (see the technical guide)"
+  elif [[ $WIFI_IFACE != auto && ! -e /sys/class/net/$WIFI_IFACE ]]; then
+    warn "Configured Wi-Fi interface $WIFI_IFACE not present; using auto"; WIFI_IFACE=auto
   fi
-  [[ -e /sys/class/net/$WIFI_IFACE ]] || warn "Wi-Fi interface $WIFI_IFACE not found (driver not loaded?)"
 
   local root_free; root_free=$(df -Pm / | awk 'NR==2{print $4}')
   ((root_free > 1200)) || warn "Only ${root_free} MB free on /; the Python apps need ~450 MB"
@@ -218,7 +241,7 @@ phase_preflight() {
   if [[ -n ${SSH_CONNECTION:-} ]]; then
     local via; via=$(ip -o route get "${SSH_CONNECTION%% *}" 2>/dev/null | grep -o 'dev [^ ]*' | cut -d' ' -f2)
     say "   You are connected over SSH via ${via:-?}."
-    [[ $via == "$WIFI_IFACE" ]] && say "   The network phase changes Wi-Fi; it rolls back by itself if the box loses its connection."
+    [[ -e /sys/class/net/$via/wireless ]] && say "   The network phase changes Wi-Fi; it rolls back by itself if the box loses its connection."
   fi
   say "   Settings: hostname=$WYSE_HOSTNAME admin=$ADMIN_USER clinic=$CLINIC_USER wifi=$WIFI_IFACE"
   say "             hotspot='$HOTSPOT_SSID' ($([[ -n $HOTSPOT_PASSWORD ]] && echo WPA2 || echo open)) timezone=$TIMEZONE"
@@ -321,6 +344,19 @@ EOF
   done
   ((missing_any)) && die "An initramfs lacks the eMMC drivers. DO NOT REBOOT until this is fixed."
   ok "Every installed kernel's initramfs has mmc_block/sdhci"
+
+  # The Cherry Trail SDIO controller (Wi-Fi) is not always probed on its own, and then
+  # mlan0 never appears and the setup hotspot can't start. Load the drivers explicitly.
+  step "Wi-Fi drivers loaded at boot"
+  install_file 644 /etc/modules-load.d/wyse-hw.conf <<'EOF' || true
+# Wyse 3040: eMMC/SDIO controller and Marvell Wi-Fi (mlan0).
+sdhci_acpi
+mmc_block
+mwifiex_sdio
+EOF
+  modprobe mwifiex_sdio 2>/dev/null || true
+  if compgen -G '/lib/firmware/mrvl/sd*' >/dev/null; then ok "Marvell SDIO Wi-Fi firmware present"
+  else warn "No Marvell SDIO Wi-Fi firmware in /lib/firmware/mrvl: install linux-firmware"; fi
 }
 
 phase_users() {
@@ -565,8 +601,10 @@ addr-gen-mode=default
 EOF
   # The setup hotspot. Written by us (not nmcli) so re-runs are exact.
   {
-    printf '[connection]\nid=wyse-setup\nuuid=%s\ntype=wifi\ninterface-name=%s\nautoconnect=false\n\n' \
-      "$(cat $CONF_DIR/hotspot-uuid 2>/dev/null || { mkdir -p $CONF_DIR; tee $CONF_DIR/hotspot-uuid </proc/sys/kernel/random/uuid; })" "$WIFI_IFACE"
+    # No interface-name: the portal brings it up on whichever Wi-Fi interface exists
+    # (a USB adapter's name, wlx<MAC>, differs per adapter).
+    printf '[connection]\nid=wyse-setup\nuuid=%s\ntype=wifi\nautoconnect=false\n\n' \
+      "$(cat $CONF_DIR/hotspot-uuid 2>/dev/null || { mkdir -p $CONF_DIR; tee $CONF_DIR/hotspot-uuid </proc/sys/kernel/random/uuid; })"
     printf '[wifi]\nmode=ap\nband=bg\nssid=%s\n\n' "$HOTSPOT_SSID"
     if [[ -n $HOTSPOT_PASSWORD ]]; then
       printf '[wifi-security]\nkey-mgmt=wpa-psk\nproto=rsn;\npairwise=ccmp;\ngroup=ccmp;\npsk=%s\n\n' "$HOTSPOT_PASSWORD"
@@ -579,9 +617,9 @@ EOF
 # Convert Wi-Fi networks defined in netplan (by the Ubuntu installer) into NM profiles,
 # so the box stays on the same Wi-Fi after the switch. Prints the profile names.
 migrate_netplan_wifi() {
-  python3 - "$NM_CONN_DIR" "$WIFI_IFACE" <<'EOF'
+  python3 - "$NM_CONN_DIR" <<'EOF'
 import glob, os, sys, yaml, configparser
-out_dir, iface = sys.argv[1], sys.argv[2]
+out_dir = sys.argv[1]
 def esc(v):  # GKeyFile escaping, as in wyse_wifi_portal.py
     v = v.replace('\\', '\\\\').replace('\t', '\\t'); s = v.lstrip(' ')
     return '\\s' * (len(v) - len(s)) + s
@@ -605,8 +643,7 @@ for path in sorted(glob.glob('/etc/netplan/*.yaml')):
             if os.path.exists(dest):
                 print(pid); n += 1; continue
             c = configparser.ConfigParser(interpolation=None); c.optionxform = str
-            c['connection'] = {'id': pid, 'type': 'wifi', 'interface-name': iface,
-                               'autoconnect': 'true'}
+            c['connection'] = {'id': pid, 'type': 'wifi', 'autoconnect': 'true'}
             c['wifi'] = {'mode': 'infrastructure', 'ssid': esc(str(ssid))}
             if psk:
                 c['wifi-security'] = {'key-mgmt': 'wpa-psk', 'psk': esc(str(psk))}
@@ -642,6 +679,10 @@ phase_portal() {
     ok "Removed old hotspot profile $file"
   done < <(nmcli -t -f NAME,UUID,FILENAME connection show 2>/dev/null)
   write_nm_files && changed=1 || true
+  # Saved Wi-Fi networks tied to one interface (older kit versions used mlan0; networks
+  # added by hand with nmcli are tied to whatever adapter was in use) must work on any
+  # adapter: a USB adapter's name, wlx<MAC>, differs per adapter.
+  untie_wifi_profiles && changed=1 || true
   systemctl daemon-reload
   systemctl enable -q wyse-wifi-portal.service
   if nm_manages_wifi; then
@@ -653,14 +694,42 @@ phase_portal() {
   fi
 }
 
+# Remove interface bindings from every saved client Wi-Fi network (not the hotspot).
+# Returns 0 if anything changed. Works for keyfiles and NetworkManager's netplan-backed
+# profiles (/etc/netplan/90-NM-*.yaml) alike; falls back to editing keyfiles when
+# NetworkManager isn't running (first boot).
+untie_wifi_profiles() {
+  local changed=1 name uuid type ifname f
+  if systemctl is-active -q NetworkManager; then
+    while IFS=: read -r name uuid type; do
+      [[ $type == 802-11-wireless && $name != wyse-setup ]] || continue
+      ifname=$(nmcli -g connection.interface-name connection show "$uuid" 2>/dev/null)
+      [[ -n $ifname ]] || continue
+      nmcli connection modify "$uuid" connection.interface-name "" && changed=0 \
+        && ok "Wi-Fi network '$name' was tied to $ifname; now works on any adapter"
+    done < <(nmcli -t -f NAME,UUID,TYPE connection show 2>/dev/null)
+  else
+    for f in "$NM_CONN_DIR"/*.nmconnection; do
+      [[ $(basename "$f") == wyse-setup.nmconnection ]] && continue
+      grep -q '^type=wifi' "$f" && grep -q '^interface-name=' "$f" || continue
+      backup "$f"; sed -i '/^interface-name=/d' "$f"; changed=0
+      ok "$(basename "$f" .nmconnection) now works on any Wi-Fi adapter"
+    done
+  fi
+  return $changed
+}
+
 nm_manages_wifi() {
   # NetworkManager must manage the device AND the installer's networkd/wpa_supplicant
   # must have let go of it (otherwise NM shows it "unavailable" forever).
   systemctl is-active -q NetworkManager || return 1
-  local st; st=$(nmcli -t -f DEVICE,STATE device status 2>/dev/null | awk -F: -v d="$WIFI_IFACE" '$1==d{print $2}')
-  [[ -n $st && $st != unmanaged ]] || return 1
   systemctl list-units --plain --no-legend --state=active 'netplan-wpa*' 2>/dev/null | grep -q . && return 1
-  networkctl list --no-legend 2>/dev/null | awk -v d="$WIFI_IFACE" '$2==d{print $5}' | grep -Eq 'configured|configuring' && return 1
+  local w st
+  for w in $(wifi_ifaces); do   # no Wi-Fi at all is fine (Ethernet-only box)
+    st=$(nmcli -t -f DEVICE,STATE device status 2>/dev/null | awk -F: -v d="$w" '$1==d{print $2}')
+    [[ -n $st && $st != unmanaged ]] || return 1
+    networkctl list --no-legend 2>/dev/null | awk -v d="$w" '$2==d{print $5}' | grep -Eq 'configured|configuring' && return 1
+  done
   return 0
 }
 

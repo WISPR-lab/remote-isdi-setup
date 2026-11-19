@@ -36,6 +36,9 @@ files/clinic-session          start ISDi for a consultation, print the link
 files/wyse-doctor             health check with fixes
 files/wyse-seal               prepare a golden image (Clonezilla)
 files/wyse-firstboot(.service) new identity for a restored clone
+files/clonezilla/             auto-restore USB: wyse-autorestore.sh (copy to the stick's
+                              root) and the boot menus (boot/grub/grub.cfg,
+                              syslinux/syslinux.cfg) that run it by default
 files/motd-wyse               login message
 tests/test_portal.py          python3 -m unittest discover -s tests
 legacy/setup-wyse3040.sh      the first prototype (superseded)
@@ -52,6 +55,9 @@ legacy/setup-wyse3040.sh      the first prototype (superseded)
   inside the tailnet only.
 - NetworkManager runs Wi-Fi and Ethernet. Ethernet is preferred when plugged in. Wi-Fi
   power saving is off. A client's phone can never become the box's Internet connection.
+- Wi-Fi: the built-in card or a USB adapter (tested: Realtek RTL8821CU "AC tiny" and
+  RTL8822BU "Dual Band"); the kit picks whichever is present, and adapters can be swapped.
+  See [docs/technical-guide.md](docs/technical-guide.md) section 2e.
 - If the box has no network, an **open** `Wyse-Setup-NN` hotspot comes up with a setup
   page at http://10.42.0.1. While nobody uses the hotspot, the box retries its saved
   networks every 5 minutes.

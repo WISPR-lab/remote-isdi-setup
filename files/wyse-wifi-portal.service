@@ -6,6 +6,7 @@ After=NetworkManager.service
 
 [Service]
 Type=simple
+# auto = built-in mlan0 or a USB Wi-Fi adapter, whichever is present
 Environment=WYSE_WIFI_IFACE=@WIFI_IFACE@
 # Seconds: retry saved Wi-Fi while the hotspot is idle / fall back to the hotspot
 # when Wi-Fi has had no Internet (0 = never). See the technical guide.

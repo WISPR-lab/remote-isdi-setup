@@ -33,6 +33,18 @@ hostname "$name"
 sed -i "s/^127\.0\.1\.1.*/127.0.1.1 $name/" /etc/hosts
 log "hostname $name"
 
+# Wi-Fi: the setup hotspot needs mlan0. Load the drivers (also listed in
+# /etc/modules-load.d/wyse-hw.conf) and record whether the card came up.
+modprobe sdhci_acpi 2>/dev/null; modprobe mwifiex_sdio 2>/dev/null
+for _ in $(seq 15); do compgen -G '/sys/class/net/*/wireless' >/dev/null && break; sleep 1; done
+if compgen -G '/sys/class/net/*/wireless' >/dev/null; then
+  log "Wi-Fi interface: $(basename "$(dirname "$(compgen -G '/sys/class/net/*/wireless' | head -1)")")"
+elif grep -qs 0x02df /sys/bus/sdio/devices/*/vendor; then
+  log "WARNING: Wi-Fi card present but no interface (driver/firmware); see: dmesg | grep -i mwifiex"
+else
+  log "WARNING: no Wi-Fi card found (BIOS WLAN off, or no Wi-Fi module); Ethernet only, no setup hotspot"
+fi
+
 # Disarm first: whatever happens below, never run (and delay boot) again.
 rm -f /etc/wyse/firstboot-pending
 systemctl disable wyse-firstboot.service

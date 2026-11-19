@@ -12,8 +12,9 @@ Plain-language material for clients and advocates is in
 
 ## 1. What the box is
 
-A **Dell Wyse 3040** thin client (quad-core Atom, 2 GB RAM, 8 or 16 GB eMMC, Marvell
-SDIO Wi-Fi `mlan0`) running **Ubuntu Server 26.04**. It sits at a partner clinic.
+A **Dell Wyse 3040** thin client (quad-core Atom, 2 GB RAM, 8 or 16 GB eMMC; Wi-Fi is
+either the built-in Marvell SDIO card `mlan0` or a USB adapter, see 2e) running
+**Ubuntu Server 26.04**. It sits at a partner clinic.
 The client's phone plugs into it by USB. A consultant somewhere else connects to it
 over Tailscale and uses:
 
@@ -207,6 +208,39 @@ Stick on the box: **name** (`wyse-03`), **setup Wi-Fi name** (`Wyse-Setup-03`), 
 
 ---
 
+### 2e. Wi-Fi: built-in card or USB adapter
+
+Some Wyse 3040s have no Wi-Fi card. A USB Wi-Fi adapter works instead, with no extra
+software: Ubuntu's kernel has the drivers (`rtw88`) and firmware. The kit doesn't care
+which Wi-Fi interface it gets: the portal picks one every few seconds (one that is
+connected; else one that can run a hotspot, built-in before USB). The hotspot and saved
+networks aren't tied to an interface, so an adapter can be swapped, or moved to another
+box, and the box rejoins its Wi-Fi within seconds.
+
+Tested on 2026-11-19 (upload from the box to a PC on the same 2.4 GHz network; a
+PhoneView session needs about **5 Mbit/s**: Android video 4 Mbit/s by default, iPhone
+screenshots about 1.5 Mbit/s):
+
+| Adapter | USB ID / driver | Antennas, bus | Upload | Hotspot |
+|---|---|---|---|---|
+| Built-in `mlan0` | Marvell SDIO, `mwifiex_sdio` | 2×2, SDIO | 31–35 Mbit/s | yes |
+| "AC tiny" (nano dongle) | `0bda:c811` RTL8821CU, `rtw88_8821cu` | 1×1, USB 2 | 32–34 Mbit/s (29 via Tailscale) | yes, tested with a phone |
+| "Dual Band – antenna" | `0bda:b82c` RTL8822BU, `rtw88_8822bu` | 2×2, USB 3 | 58–68 Mbit/s | yes (AP mode) |
+| "AC antenna" | `0bda:c811` RTL8821CU + external antenna | 1×1, USB 2 | not measured: saw the network at 24 % in a test next to a USB 3 adapter | yes (AP mode) |
+
+Recommendation: **AC tiny** as the standard adapter (cheapest, as fast as the built-in
+card, 6× the needed speed). Use the **Dual Band** adapter where the box must sit far from
+the clinic's router. Use one model per role so remote troubleshooting stays simple.
+
+Placement: plug the adapter into a **USB 2 port away from any USB 3 device** (USB 3 is a
+known source of 2.4 GHz interference), and keep the client's phone in another port. Check
+the result with `wyse-doctor` (it lists every adapter, its driver, and whether it can run
+the hotspot) and `iw dev <interface> link` (signal better than about -70 dBm is fine).
+
+Any adapter whose `iw phy` lists `* AP` under "Supported interface modes" and has an
+in-kernel driver should work; avoid adapters that need out-of-tree drivers (DKMS), which
+break on kernel updates at boxes nobody can visit.
+
 ## 3. Running a remote consultation
 
 **Consultant**, on a laptop signed in to Tailscale:
@@ -270,7 +304,7 @@ works**: plug a cable into the box and it takes priority over Wi-Fi.
 |---|---|
 | Online over Wi-Fi or Ethernet | Nothing |
 | Just booted | Waits 45 s for saved networks to connect |
-| No network | Scans (the radio can't scan while it is a hotspot), starts the hotspot `Wyse-Setup-NN` at 10.42.0.1, serves the setup page on port 80; DNS answers every name with 10.42.0.1 so phones show the sign-in page |
+| No network | First tries the saved networks (at most every 5 min); then scans (the radio can't scan while it is a hotspot), starts the hotspot `Wyse-Setup-NN` at 10.42.0.1, serves the setup page on port 80; DNS answers every name with 10.42.0.1 so phones show the sign-in page |
 | Hotspot up, nobody using it for 5 min (`WYSE_RETRY_SAVED_SECONDS=300`) | Drops the hotspot for ~40 s and tries each saved network (the router may just have been rebooting); refreshes the scan list; brings the hotspot back if none works |
 | On Wi-Fi, but no Internet and Tailscale offline for 15 min (`WYSE_NO_INTERNET_SECONDS=900`), and no ISDi/PhoneView running | Starts the hotspot so staff can choose another network (then the 5-minute retry applies) |
 | A typed password fails | Restores the previously working profile, brings the hotspot back, shows an error on the page |
@@ -291,7 +325,7 @@ Tune the timings in `/etc/systemd/system/wyse-wifi-portal.service`
 | Deploy a newer kit | `scp -r remote-isdi-setup admin@wyse-03:` then `sudo ./remote-isdi-setup/setup-wyse.sh` (it refreshes `/opt/wyse-setup`) |
 | Change the `clinic` password | `sudo passwd clinic` |
 | See saved Wi-Fi | `nmcli connection show` (profiles `wyse-site*`) |
-| Add a Wi-Fi remotely (before moving a box) | `sudo nmcli connection add type wifi ifname mlan0 con-name wyse-site-2 ssid "Name" wifi-sec.key-mgmt wpa-psk wifi-sec.psk "password"` |
+| Add a Wi-Fi remotely (before moving a box) | `sudo nmcli connection add type wifi con-name wyse-site-2 ssid "Name" wifi-sec.key-mgmt wpa-psk wifi-sec.psk "password"` (no `ifname`, so it works on any adapter) |
 | Logs | `journalctl -u wyse-wifi-portal`, `journalctl -u NetworkManager`, `/var/log/wyse-setup.log` |
 
 Security updates install automatically (unattended-upgrades) but the box never reboots
@@ -331,7 +365,11 @@ this with someone at the clinic, in this order:
 | "NetworkManager doesn't manage mlan0" | The network phase hasn't run or was rolled back: `sudo /opt/wyse-setup/setup-wyse.sh --only network`; read `journalctl -u wyse-net-switch` |
 | NM shows mlan0 *unavailable* and log says "wpa_supplicant couldn't grab this interface" | The installer's `netplan-wpa-mlan0` supplicant is still running. The network phase stops it; by hand: `sudo systemctl stop 'netplan-wpa*'; sudo systemctl restart systemd-networkd NetworkManager` |
 | Ethernet shows *unmanaged* right after the switch | Stale udev rule in `/run/udev/rules.d/90-netplan.rules`; fixed on reboot, or: `sudo rm /run/udev/rules.d/90-netplan.rules; sudo udevadm trigger -c change -s net; sudo nmcli device set enp1s0 managed yes` |
-| "Wi-Fi device mlan0 not found" | Driver (`mwifiex_sdio`) failed to load the firmware. Cold boot (unplug power). `dmesg | grep -i mwifiex` |
+| "No Wi-Fi interface" (built-in card) | Driver (`mwifiex_sdio`) failed to load the firmware. Cold boot (unplug power). `dmesg | grep -i mwifiex`. Or plug in a USB adapter (2e) |
+| "No Wi-Fi interface" with a USB adapter plugged in | Unsupported adapter or missing firmware: `lsusb`, `sudo dmesg | grep -iE 'rtw|firmware' | tail`. Use a tested adapter (2e) |
+| "can't run a hotspot (no AP mode)" | That adapter can't host the setup page; use one from the table in 2e |
+| Portal log: "interface names of the device and the connection didn't match" | A saved network is tied to another adapter (added by hand with `ifname`). `sudo /opt/wyse-setup/setup-wyse.sh --only portal` unties all of them |
+| Weak signal or slow with a USB adapter | Move it to a USB 2 port away from USB 3 devices; for distance use the 2×2 Dual Band adapter; check `iw dev <if> link` |
 | Setup hotspot is ON | No known network reachable. Section 4 with local staff |
 | "Captive portal is probably intercepting" / no Internet | Guest Wi-Fi with an accept page. Not supported: choose another network |
 | Weak signal (< 35 %) | Move the box, or Ethernet |
@@ -416,7 +454,20 @@ sudo journalctl -b -u wyse-wifi-portal -u NetworkManager --no-pager | tail -200
 
 ---
 
-## 8. Tested on hardware (2026-11-09)
+## 8. Tested on hardware
+
+### 2026-11-19: USB Wi-Fi
+
+- The "AC tiny" adapter (RTL8821CU) as client and as hotspot; 32–34 Mbit/s upload.
+- Box with the built-in card removed (driver blocked): portal switched to the USB adapter;
+  after unplugging and replugging the adapter the box was back online in 14 s.
+- A Wyse with no Wi-Fi card, running on the USB adapter: setup hotspot came up, a phone
+  joined it and set the Wi-Fi through the page, box went online.
+- Reboots of boxes with the built-in card and with USB adapters; NetworkManager picks the
+  adapter by itself.
+- A hand-made Wi-Fi profile tied to a removed adapter is untied by the portal phase.
+
+### 2026-11-09
 
 On wyse-01 (16 GB) and wyse-02 (8 GB), Ubuntu 26.04.1, kernel 7.0.0-42:
 

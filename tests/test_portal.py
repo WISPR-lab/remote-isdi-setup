@@ -53,10 +53,45 @@ class Profiles(unittest.TestCase):
             self.assertEqual(portal.saved_wifi_profiles(), ['wyse-site-1', 'wyse-site'])
 
     def test_device_state(self):
-        with mock.patch.object(portal, 'nm', return_value=done('100 (connected)\n')):
-            self.assertEqual(portal.device_state(), 100)
-        with mock.patch.object(portal, 'nm', return_value=done('', 10)):
+        with mock.patch.object(portal, 'IFACE', 'mlan0'):
+            with mock.patch.object(portal, 'nm', return_value=done('100 (connected)\n')):
+                self.assertEqual(portal.device_state(), 100)
+            with mock.patch.object(portal, 'nm', return_value=done('', 10)):
+                self.assertEqual(portal.device_state(), 0)
+        with mock.patch.object(portal, 'IFACE', ''):
             self.assertEqual(portal.device_state(), 0)
+
+
+class PickInterface(unittest.TestCase):
+    def pick(self, status, ap=(), usb=()):
+        with mock.patch.object(portal, 'IFACE_SETTING', 'auto'), \
+             mock.patch.object(portal, 'nm', return_value=done(status)), \
+             mock.patch.object(portal, 'supports_ap', side_effect=lambda d: d in ap), \
+             mock.patch.object(portal, 'is_usb', side_effect=lambda d: d in usb):
+            return portal.pick_iface()
+
+    def test_connected_interface_wins(self):
+        st = 'mlan0:wifi:disconnected\nwlx90de80559b80:wifi:connected\np2p-dev-mlan0:wifi-p2p:disconnected'
+        self.assertEqual(self.pick(st, ap={'mlan0', 'wlx90de80559b80'}, usb={'wlx90de80559b80'}),
+                         'wlx90de80559b80')
+
+    def test_builtin_preferred_over_usb_when_idle(self):
+        st = 'wlx90de80559b80:wifi:disconnected\nmlan0:wifi:disconnected'
+        self.assertEqual(self.pick(st, ap={'mlan0', 'wlx90de80559b80'}, usb={'wlx90de80559b80'}), 'mlan0')
+
+    def test_ap_capable_preferred(self):
+        st = 'mlan0:wifi:disconnected\nwlx90de80559b80:wifi:disconnected'
+        self.assertEqual(self.pick(st, ap={'wlx90de80559b80'}, usb={'wlx90de80559b80'}), 'wlx90de80559b80')
+
+    def test_usb_only_box(self):
+        st = 'enp1s0:ethernet:unavailable\nwlx00e04c123456:wifi:disconnected'
+        self.assertEqual(self.pick(st, ap={'wlx00e04c123456'}, usb={'wlx00e04c123456'}), 'wlx00e04c123456')
+
+    def test_no_wifi_at_all(self):
+        self.assertEqual(self.pick('enp1s0:ethernet:connected\nlo:loopback:unmanaged'), '')
+
+    def test_unmanaged_ignored(self):
+        self.assertEqual(self.pick('mlan0:wifi:unmanaged'), '')
 
     def test_failed_connect_restores_previous_profile(self):
         with tempfile.TemporaryDirectory() as d:

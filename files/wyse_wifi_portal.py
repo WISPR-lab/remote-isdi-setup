@@ -27,7 +27,10 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs
 
-IFACE = os.environ.get('WYSE_WIFI_IFACE', 'mlan0')
+# 'auto' (default): use whichever Wi-Fi interface is present (built-in mlan0 or a USB
+# dongle such as wlx90de80559b80), re-checked every cycle so a dongle can be swapped.
+IFACE_SETTING = os.environ.get('WYSE_WIFI_IFACE', 'auto') or 'auto'
+IFACE = '' if IFACE_SETTING == 'auto' else IFACE_SETTING
 HOTSPOT = 'wyse-setup'
 IP = '10.42.0.1'
 PORT = 80
@@ -54,6 +57,8 @@ def nm(*args, timeout=35):
 
 
 def current_profile():
+    if not IFACE:
+        return ''
     p = nm('-g', 'GENERAL.CONNECTION', 'device', 'show', IFACE, timeout=8)
     return p.stdout.strip() if p.returncode == 0 else ''
 
@@ -68,9 +73,58 @@ def hotspot_active():
     return current_profile() == HOTSPOT
 
 
+def wifi_devices():
+    """[(device, state)] for every Wi-Fi interface NetworkManager knows (not p2p)."""
+    p = nm('-t', '-f', 'DEVICE,TYPE,STATE', 'device', 'status', timeout=8)
+    out = []
+    for line in p.stdout.splitlines():
+        parts = split_terse(line)
+        if len(parts) >= 3 and parts[1] == 'wifi':
+            out.append((parts[0], parts[2]))
+    return out
+
+
+def supports_ap(dev):
+    try:
+        phy = Path(f'/sys/class/net/{dev}/phy80211/name').read_text().strip()
+        info = subprocess.run(['iw', 'phy', phy, 'info'], capture_output=True, text=True,
+                              timeout=5, check=False).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    block = []
+    for line in info.split('Supported interface modes:', 1)[-1].splitlines()[1:]:
+        if not line.strip().startswith('*'):
+            break
+        block.append(line.strip())
+    return '* AP' in block
+
+
+def is_usb(dev):
+    try:
+        return '/usb' in os.path.realpath(f'/sys/class/net/{dev}/device')
+    except OSError:
+        return False
+
+
+def pick_iface():
+    """The Wi-Fi interface to use: one already connected (client or hotspot), else one
+    that can be an access point, built-in before USB. '' if there is none."""
+    if IFACE_SETTING != 'auto':
+        return IFACE_SETTING
+    devs = [(d, st) for d, st in wifi_devices() if st not in ('unmanaged',)]
+    for d, st in devs:
+        if st == 'connected':
+            return d
+    usable = [d for d, st in devs if st != 'unavailable'] or [d for d, _ in devs]
+    usable.sort(key=lambda d: (not supports_ap(d), is_usb(d), d))
+    return usable[0] if usable else ''
+
+
 def device_state():
     """NetworkManager state number of the Wi-Fi device (100 connected, 30 disconnected,
     40-90 activating, 10/20 unmanaged/unavailable, 0 unknown/missing)."""
+    if not IFACE:
+        return 0
     p = nm('-g', 'GENERAL.STATE', 'device', 'show', IFACE, timeout=8)
     try:
         return int(p.stdout.strip().split()[0])
@@ -252,6 +306,17 @@ def rescan_worker():
         change_lock.release()
 
 
+def connect_saved(profiles):
+    """Try each saved Wi-Fi network on IFACE. Caller holds change_lock. True if one connects."""
+    for name in profiles:
+        r = nm('--wait', '30', 'connection', 'up', name, 'ifname', IFACE, timeout=40)
+        if r.returncode == 0 and current_profile() == name:
+            log.info('Connected to saved Wi-Fi %r on %s', name, IFACE)
+            return True
+        log.info('Saved Wi-Fi %r not available: %s', name, r.stderr.strip())
+    return False
+
+
 def retry_saved_networks():
     """Drop the hotspot and try each saved Wi-Fi network. Caller holds change_lock.
     Returns True if one connected; otherwise refreshes the scan and restores the hotspot."""
@@ -264,12 +329,8 @@ def retry_saved_networks():
     try:
         nm('--wait', '10', 'connection', 'down', HOTSPOT, timeout=15)
         time.sleep(2)
-        for name in profiles:
-            r = nm('--wait', '30', 'connection', 'up', name, 'ifname', IFACE, timeout=40)
-            if r.returncode == 0 and current_profile() == name:
-                log.info('Reconnected to saved Wi-Fi %r', name)
-                return True
-            log.info('Saved Wi-Fi %r not available: %s', name, r.stderr.strip())
+        if connect_saved(profiles):
+            return True
         nm('device', 'disconnect', IFACE, timeout=15)
         time.sleep(2)
         scan_before_hotspot(attempts=2)  # the radio is free: refresh the list too
@@ -311,8 +372,8 @@ def write_profile(ssid, password):
     # Keep PSK out of process command lines, command history, and logs.
     cfg = configparser.ConfigParser(interpolation=None)
     cfg.optionxform = str
-    cfg['connection'] = {'id': 'wyse-site', 'type': 'wifi',
-                         'interface-name': IFACE, 'autoconnect': 'true'}
+    # No interface-name: the profile must work on whichever Wi-Fi interface is present.
+    cfg['connection'] = {'id': 'wyse-site', 'type': 'wifi', 'autoconnect': 'true'}
     cfg['wifi'] = {'mode': 'infrastructure', 'ssid': keyfile_escape(ssid)}
     if password:
         cfg['wifi-security'] = {'key-mgmt': 'wpa-psk', 'psk': keyfile_escape(password)}
@@ -537,14 +598,15 @@ def serve_hotspot():
 
 
 def main():
-    global server
-    log.info('Wi-Fi onboarding started on interface %s (retry saved every %ss, '
-             'no-Internet fallback after %ss)', IFACE, RETRY_SAVED, NO_INTERNET)
+    global server, IFACE
+    log.info('Wi-Fi onboarding started (interface %s; retry saved every %ss, '
+             'no-Internet fallback after %ss)', IFACE_SETTING, RETRY_SAVED, NO_INTERNET)
     time.sleep(BOOT_GRACE)  # Allow saved Wi-Fi profiles to reconnect after boot.
     scanned = False
     hotspot_since = None
     offline_since = None
     next_net_check = 0.0
+    last_saved_try = float('-inf')
     while True:
         try:
             if change_lock.locked():
@@ -553,10 +615,21 @@ def main():
                 time.sleep(5)
                 continue
             now = time.monotonic()
+            chosen = pick_iface()
+            if chosen != IFACE:
+                log.info('Using Wi-Fi interface %s%s', chosen or '(none)',
+                         ' (USB)' if chosen and is_usb(chosen) else '')
+                IFACE = chosen
+                scanned = False
             profile = current_profile()
             state = device_state()
             if state == 0 or state in (10, 20):
-                log.warning('Wi-Fi device %s missing or unavailable (state %s)', IFACE, state)
+                if ethernet_connected():
+                    time.sleep(30)  # fine: online over Ethernet, nothing to set up
+                    continue
+                log.warning('No usable Wi-Fi interface (%s, state %s): no setup hotspot '
+                            'possible; plug in Ethernet or a USB Wi-Fi adapter',
+                            IFACE or 'none found', state)
                 time.sleep(30)
                 continue
             if profile == HOTSPOT:
@@ -608,6 +681,7 @@ def main():
                             scan_before_hotspot()
                             scanned = True
                             hotspot_up()
+                            last_saved_try = time.monotonic()  # we just left it on purpose
                         finally:
                             change_lock.release()
                         offline_since = None
@@ -618,6 +692,21 @@ def main():
             if ethernet_connected():
                 time.sleep(10)
                 continue
+            # Offline. Before opening the hotspot, try the saved networks once (then at
+            # most every RETRY_SAVED): covers a USB adapter that appeared late or was
+            # swapped, and NetworkManager not having autoconnected yet.
+            profiles = saved_wifi_profiles()
+            if (profiles and now - last_saved_try >= (RETRY_SAVED or 300)
+                    and change_lock.acquire(blocking=False)):
+                last_saved_try = now
+                try:
+                    log.info('Offline on %s; trying saved Wi-Fi before the hotspot: %s',
+                             IFACE, ', '.join(profiles))
+                    ok = connect_saved(profiles)
+                finally:
+                    change_lock.release()
+                if ok:
+                    continue
             scan_before_hotspot()
             scanned = True
             if not hotspot_up():

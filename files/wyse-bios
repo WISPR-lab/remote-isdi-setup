@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""wyse-bios: read (and optionally set) Dell BIOS settings from Linux on a Wyse 3040.
+
+Uses the kernel's dell-smbios WMI interface (/dev/wmi/dell-smbios), the same token
+mechanism as Dell's libsmbios/smbios-token-ctl, which Ubuntu no longer packages.
+Token IDs and names are from Dell's libsmbios doc/token_list.csv.
+
+  sudo wyse-bios                 show the settings below and which option is active
+  sudo wyse-bios --set ac-on     AC Power Recovery = On   (also: ac-last, ac-off)
+
+Run as root. Writing may be refused if a BIOS admin password is set.
+"""
+import fcntl
+import os
+import struct
+import sys
+
+DEV = '/dev/wmi/dell-smbios'
+TOKENS = '/sys/devices/platform/dell-smbios.0/tokens'
+# <linux/wmi.h>: _IOWR(WMI_IOC='W', 0, struct dell_wmi_smbios_buffer);
+# packed struct = 8 (length) + 36 (std) + 8 (ext header) = 52 bytes
+DELL_WMI_SMBIOS_CMD = (3 << 30) | (52 << 16) | (ord('W') << 8) | 0
+CLASS_TOKEN_READ, CLASS_TOKEN_WRITE, SELECT_TOKEN_STD = 0, 1, 0
+
+SETTINGS = [  # (setting, [(token, option), ...])
+    ('AC Power Recovery', [(0x00A1, 'Off'), (0x00A2, 'Last'), (0x00A3, 'On')]),
+    ('Wireless LAN', [(0x017F, 'Disabled'), (0x0180, 'Enabled')]),
+    ('C-States (BIOS)', [(0x024B, 'Enabled'), (0x024C, 'Disabled')]),
+    ('Wake-on-LAN', [(0x0055, 'Disabled'), (0x006D, 'Enabled')]),
+    ('Auto-on', [(0x0028, 'Disabled'), (0x0029, 'Every day'), (0x002A, 'Weekdays')]),
+    ('USB boot', [(0x009C, 'USB emulation off'), (0x009B, 'Enabled')]),
+    ('Rear dual USB', [(0x01D4, 'Off'), (0x01D5, 'On')]),
+    ('Front USB ports', [(0x014E, 'Disabled'), (0x014F, 'Enabled')]),
+    ('USB wake', [(0x0146, 'Off'), (0x0147, 'Enabled')]),
+    ('Embedded NIC', [(0x002E, 'Disabled'), (0x006E, 'Enabled, no PXE'), (0x002D, 'Enabled with PXE')]),
+    ('Virtualization', [(0x014A, 'Disabled'), (0x014B, 'Enabled')]),
+    ('Turbo', [(0x01EA, 'Off'), (0x01EB, 'Enabled')]),
+    ('SpeedStep', [(0x00ED, 'Disabled'), (0x00F0, 'Automatic')]),
+    ('Password status', [(0x009F, 'Locked'), (0x00A0, 'Unlocked')]),
+    ('Admin setup lockout', [(0x02BD, 'Enabled'), (0x02BE, 'Disabled')]),
+    ('Boot menu restriction', [(0x0266, 'On'), (0x0267, 'Off')]),
+]
+SET_ALIASES = {'ac-on': 0x00A3, 'ac-last': 0x00A2, 'ac-off': 0x00A1}
+
+
+def token(tid):
+    """(location, value) of a token, or None if this BIOS doesn't have it."""
+    base = f'{TOKENS}/{tid:04x}'
+    try:
+        loc = int(open(base + '_location').read().strip(), 16)
+        val = int(open(base + '_value').read().strip(), 16)
+    except FileNotFoundError:
+        return None
+    return loc, val
+
+
+def buffer_size():
+    # Reading the device returns the buffer size the firmware needs (u64).
+    # The device can't seek, so read it once from a fresh handle.
+    with open(DEV, 'rb', buffering=0) as f:
+        return struct.unpack('<Q', f.read(8))[0]
+
+
+def smi(cls, sel, args):
+    size = BUFSIZE
+    buf = bytearray(size)
+    struct.pack_into('<QHH4I', buf, 0, size, cls, sel, *(list(args) + [0] * 4)[:4])
+    fcntl.ioctl(fd, DELL_WMI_SMBIOS_CMD, buf, True)
+    return struct.unpack_from('<4I', buf, 8 + 4 + 16)  # output[0..3]
+
+
+def is_active(tid):
+    t = token(tid)
+    if t is None:
+        return None
+    out = smi(CLASS_TOKEN_READ, SELECT_TOKEN_STD, [t[0]])
+    if out[0] != 0:
+        raise OSError(f'token {tid:04X} read failed (status {out[0]:#x})')
+    return out[1] == t[1]
+
+
+def main():
+    if os.geteuid() != 0:
+        sys.exit('run as root: sudo wyse-bios')
+    if not os.path.exists(DEV):
+        os.system('modprobe dell_smbios 2>/dev/null')
+    if not os.path.exists(DEV):
+        sys.exit(f'{DEV} missing: this BIOS has no Dell SMBIOS WMI interface')
+    global fd, BUFSIZE
+    BUFSIZE = buffer_size()
+    fd = os.open(DEV, os.O_RDWR)
+
+    if len(sys.argv) == 3 and sys.argv[1] == '--set':
+        tid = SET_ALIASES.get(sys.argv[2])
+        t = token(tid) if tid else None
+        if t is None:
+            sys.exit(f'unknown or unsupported setting: {sys.argv[2]}')
+        out = smi(CLASS_TOKEN_WRITE, SELECT_TOKEN_STD, [t[0], t[1]])
+        if out[0] != 0:
+            sys.exit(f'BIOS refused (status {out[0]:#x}); an admin password may be required')
+        print(f'{sys.argv[2]}: done; now active: {is_active(tid)}')
+        return
+
+    for name, opts in SETTINGS:
+        states = []
+        for tid, label in opts:
+            try:
+                a = is_active(tid)
+            except OSError as e:
+                a = f'error: {e}'
+            states.append((label, a))
+        active = [l for l, a in states if a is True]
+        known = [l for l, a in states if a is not None]
+        errors = [a for l, a in states if isinstance(a, str)]
+        if not known:
+            continue
+        if errors:
+            print(f'{name:24} {errors[0]}')
+            continue
+        print(f'{name:24} {", ".join(active) if active else "?"}'
+              f'{"" if len(active) == 1 else "   (options: " + ", ".join(known) + ")"}')
+
+
+if __name__ == '__main__':
+    main()
