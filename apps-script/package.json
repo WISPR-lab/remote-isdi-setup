@@ -1,0 +1,11 @@
+{
+  "name": "clinic-boxes-coordinator",
+  "private": true,
+  "description": "Coordinator-program for the remote ISDi clinic boxes (Google Apps Script)",
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "emulate": "node tools/emulator.js --auto-approve",
+    "push": "npm test && npx -y @google/clasp@3.4.1 push --force",
+    "deploy": "tools/deploy.sh"
+  }
+}

@@ -1,0 +1,9 @@
+[Unit]
+Description=Ask the coordinator-program for scheduled clinic sessions
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/wyse-session poll
+TimeoutStartSec=300

@@ -1,0 +1,374 @@
+#!/usr/bin/env python3
+"""wyse-session: scheduled clinic sessions on this box.
+
+The box asks the coordinator-program (a Google Apps Script, see apps-script/) whether
+a consultation is scheduled for it. Inside a session's window it starts ISDi with a
+fresh access token (wyse-isdi.service, as the clinic account) and reports the link,
+which the coordinator-program emails to the consultants. When the consultant clicks
+"Close App and End Session", the scheduled time is over, or the consultation is
+cancelled, it stops ISDi and wipes the session: ISDi data, phone pairings, adb keys,
+and turns off USB debugging on Android phones still plugged in.
+
+  wyse-session poll           what the timer runs every minute (wyse-session.timer)
+  wyse-session status         what is scheduled/running, last contact
+  wyse-session stop [REASON]  end the running session now and wipe
+  wyse-session wipe           wipe session data (no session may be running)
+  wyse-session fingerprint    the start of this box's token hash, as in the Boxes tab
+
+Settings: COORDINATOR_URL in /etc/wyse/wyse.conf; token in /etc/wyse/coordinator.token.
+"""
+import hashlib
+import json
+import os
+import pwd
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+CONF = "/etc/wyse/wyse.conf"
+TOKEN_FILE = "/etc/wyse/coordinator.token"
+STATE_DIR = "/var/lib/wyse-session"
+STATE = STATE_DIR + "/state.json"
+RUN_DIR = "/run/wyse-session"
+ENV_FILE = RUN_DIR + "/isdi.env"
+UNIT = "wyse-isdi.service"
+PORT = 6200
+MAX_RESTARTS = 3
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def read_conf():
+    conf = {}
+    try:
+        out = subprocess.run(["bash", "-c", f"set -a; . {CONF} >/dev/null 2>&1; env -0"],
+                             capture_output=True, check=True).stdout
+        for item in out.split(b"\0"):
+            k, _, v = item.decode(errors="replace").partition("=")
+            conf[k] = v
+    except (OSError, subprocess.CalledProcessError):
+        pass
+    return conf
+
+
+def read_token():
+    try:
+        with open(TOKEN_FILE) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def kit_version():
+    try:
+        with open("/etc/wyse/setup-version") as f:
+            return f.read().split()[0]
+    except (OSError, IndexError):
+        return ""
+
+
+def load_state():
+    try:
+        with open(STATE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(st):
+    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+    tmp = STATE + ".tmp"
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        json.dump(st, f, indent=1)
+    os.replace(tmp, STATE)
+
+
+def systemctl(*args):
+    return subprocess.run(["systemctl", *args], capture_output=True, text=True)
+
+
+def unit_active():
+    return systemctl("is-active", "--quiet", UNIT).returncode == 0
+
+
+def port_busy():
+    with socket.socket() as s:
+        s.settimeout(1)
+        return s.connect_ex(("127.0.0.1", PORT)) == 0
+
+
+def tailscale_dns():
+    try:
+        out = subprocess.run(["tailscale", "status", "--json"], capture_output=True, text=True, timeout=10).stdout
+        return ((json.loads(out).get("Self") or {}).get("DNSName") or "").rstrip(".")
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return ""
+
+
+def post(url, body, timeout=40):
+    """POST JSON; Apps Script answers with a redirect that urllib follows as a GET."""
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
+                                 headers={"Content-Type": "application/json", "User-Agent": "wyse-session/1"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode())
+
+
+# ------------------------------------------------------------------ wipe
+
+def clinic_user(conf):
+    return conf.get("CLINIC_USER") or "clinic"
+
+
+def as_user(user, *cmd, timeout=20):
+    """Run as the clinic account with its own HOME (adb keeps its keys in ~/.android)."""
+    try:
+        home = pwd.getpwnam(user).pw_dir
+        return subprocess.run(["runuser", "-u", user, "--", "env", f"HOME={home}", *cmd],
+                              capture_output=True, text=True, timeout=timeout)
+    except (OSError, KeyError, subprocess.TimeoutExpired):
+        return None
+
+
+def android_debugging_off(user):
+    """Turn USB debugging off on every authorized Android phone still plugged in."""
+    r = as_user(user, "adb", "devices")
+    if not r:
+        return []
+    done = []
+    for line in r.stdout.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) == 2 and parts[1] == "device":
+            serial = parts[0]
+            for k in ("development_settings_enabled", "adb_wifi_enabled", "adb_enabled"):  # adb_enabled last: it drops the link
+                as_user(user, "adb", "-s", serial, "shell", "settings", "put", "global", k, "0", timeout=10)
+            done.append(serial)
+    return done
+
+
+def wipe(conf):
+    user = clinic_user(conf)
+    try:
+        home = pwd.getpwnam(user).pw_dir
+    except KeyError:
+        home = None
+    phones = android_debugging_off(user) if home else []
+    if home:
+        as_user(user, "adb", "kill-server", timeout=10)
+        keep = os.path.join(home, ".cache/isdi/app-info.db")   # the 48 MB app database: not client data
+        for rel in (".local/share/isdi", ".config/isdi", ".cache/isdi/temp", ".cache/isdi/logs",
+                    ".android/adbkey", ".android/adbkey.pub", ".pymobiledevice3", ".cache/pymobiledevice3"):
+            p = os.path.join(home, rel)
+            if os.path.isdir(p) and not os.path.islink(p):
+                shutil.rmtree(p, ignore_errors=True)
+            elif os.path.lexists(p):
+                os.unlink(p)
+        cache = os.path.join(home, ".cache/isdi")
+        if os.path.isdir(cache):
+            for name in os.listdir(cache):
+                p = os.path.join(cache, name)
+                if p != keep and os.path.isfile(p) and name.endswith((".json", ".log", ".txt")):
+                    os.unlink(p)
+    # iPhone pairing records kept by usbmuxd.
+    if os.path.isdir("/var/lib/lockdown"):
+        for name in os.listdir("/var/lib/lockdown"):
+            if name.endswith(".plist") and name != "SystemConfiguration.plist":
+                os.unlink(os.path.join("/var/lib/lockdown", name))
+    if os.path.exists(ENV_FILE):
+        os.unlink(ENV_FILE)
+    log("wiped session data" + (f"; USB debugging turned off on {len(phones)} Android phone(s)" if phones else ""))
+
+
+# ------------------------------------------------------------------ start / stop
+
+def start(st, sess, offset, conf):
+    if port_busy():
+        log(f"session {sess['id']}: port {PORT} already in use (a manual clinic-session?); not starting")
+        return False
+    dns = tailscale_dns()
+    if not dns:
+        log(f"session {sess['id']}: Tailscale is not connected; not starting yet")
+        return False
+    token = secrets.token_urlsafe(32)
+    os.makedirs(RUN_DIR, mode=0o700, exist_ok=True)
+    with open(os.open(ENV_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        f.write(f"ISDI_ACCESS_TOKEN={token}\n")
+    systemctl("reset-failed", UNIT)
+    r = systemctl("start", UNIT)
+    if r.returncode != 0:
+        log(f"session {sess['id']}: could not start {UNIT}: {r.stderr.strip()}")
+        return False
+    for _ in range(90):
+        if port_busy():
+            break
+        if not unit_active():
+            break
+        time.sleep(1)
+    if not port_busy():
+        log(f"session {sess['id']}: ISDi did not come up; see journalctl -u {UNIT}")
+        systemctl("stop", UNIT)
+        return False
+    st.update(session=sess["id"], link=f"https://{dns}/?token={token}", started=time.time(),
+              stop_at=sess["stop_at"] / 1000 - offset)
+    log(f"session {sess['id']}: ISDi started; ends by {time.strftime('%H:%M', time.localtime(st['stop_at']))}")
+    return True
+
+
+def finish(st, reason, conf):
+    sid = st.get("session")
+    if unit_active():
+        systemctl("stop", UNIT)
+    wipe(conf)
+    if sid:
+        st["done"] = (st.get("done") or [])[-49:] + [sid]
+        st["ended"] = {"session": sid, "reason": reason, "at": time.time()}
+        log(f"session {sid}: ended ({reason})")
+    for k in ("session", "link", "started", "stop_at", "restarts", "crashed"):
+        st.pop(k, None)
+
+
+def check_local(st, conf):
+    """What happened since the last poll, without the network."""
+    if not st.get("session"):
+        return
+    if not unit_active():
+        result = systemctl("show", "-p", "Result", "--value", UNIT).stdout.strip()
+        if result == "success":
+            finish(st, "consultant ended it", conf)       # "Close App and End Session" (SIGTERM = clean)
+        elif st.get("restarts", 0) < MAX_RESTARTS:
+            st["restarts"] = st.get("restarts", 0) + 1
+            st["crashed"] = True
+            log(f"session {st['session']}: ISDi stopped ({result}); restarting")
+        else:
+            finish(st, "ISDi kept crashing", conf)
+        return
+    if st.get("stop_at") and time.time() > st["stop_at"]:
+        finish(st, "scheduled end", conf)
+
+
+def poll(conf, st):
+    url, token = conf.get("COORDINATOR_URL", ""), read_token()
+    box = (conf.get("WYSE_HOSTNAME") or socket.gethostname()).lower()
+    if not url or not token:
+        return None
+    running = None
+    if st.get("session") and unit_active() and not st.get("crashed"):
+        running = {"session": st["session"], "link": st["link"]}
+    body = {"v": 1, "box": box, "token": token, "kit": kit_version(), "running": running, "ended": st.get("ended")}
+    try:
+        resp = post(url, body)
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        st["last_error"] = f"{time.strftime('%Y-%m-%d %H:%M')} {e}"
+        log(f"coordinator not reachable: {e}")
+        return None
+    st["last_contact"] = time.time()
+    st["last_status"] = resp.get("status")
+    if resp.get("ok"):
+        st.pop("ended", None)
+        st.pop("last_error", None)
+    return resp
+
+
+def cmd_poll():
+    conf = read_conf()
+    st = load_state()
+    check_local(st, conf)
+    if not conf.get("COORDINATOR_URL") or not read_token():
+        save_state(st)
+        return 0
+    now = time.time()
+    if not st.get("session") and now < st.get("next_poll", 0):
+        save_state(st)
+        return 0
+    resp = poll(conf, st)
+    if resp is None:
+        save_state(st)
+        return 0
+    st["next_poll"] = now + max(30, min(int(resp.get("poll") or 300), 900)) - 5
+    if not resp.get("ok"):
+        if resp.get("status") in ("pending", "denied"):
+            log(f"coordinator says: {resp['status']} (tick 'approved' for this box in the Boxes tab)")
+        save_state(st)
+        return 0
+    offset = resp["now"] / 1000 - time.time()
+    sess = resp.get("session")
+    if sess:
+        if st.get("session") == sess["id"] and unit_active() and not st.get("crashed"):
+            st["stop_at"] = sess["stop_at"] / 1000 - offset            # rescheduled end
+        elif st.get("session") == sess["id"] and st.get("crashed"):
+            st.pop("crashed", None)
+            if start(st, sess, offset, conf):
+                poll(conf, st)                                       # report the new link now
+        elif sess["id"] in (st.get("done") or []):
+            pass                                                     # ended earlier: don't restart
+        elif not st.get("session"):
+            if start(st, sess, offset, conf):
+                poll(conf, st)                                       # report the link now
+    elif st.get("session"):
+        finish(st, "cancelled or moved", conf)
+        poll(conf, st)
+    save_state(st)
+    return 0
+
+
+def cmd_status():
+    conf, st = read_conf(), load_state()
+    url = conf.get("COORDINATOR_URL", "")
+    print(f"coordinator:  {url or '(not set: scheduled sessions are off)'}")
+    print(f"token:        {'present' if read_token() else 'MISSING'}; fingerprint {fingerprint()}")
+    if st.get("last_contact"):
+        print(f"last contact: {time.strftime('%Y-%m-%d %H:%M', time.localtime(st['last_contact']))} ({st.get('last_status')})")
+    if st.get("last_error"):
+        print(f"last error:   {st['last_error']}")
+    if st.get("session"):
+        print(f"session:      {st['session']} {'running' if unit_active() else 'NOT running'}, "
+              f"ends by {time.strftime('%H:%M', time.localtime(st.get('stop_at', 0)))}")
+    else:
+        print("session:      none running")
+    return 0
+
+
+def fingerprint():
+    t = read_token()
+    return hashlib.sha256(t.encode()).hexdigest()[:12] if t else "-"
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else "status"
+    if cmd in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    if cmd == "fingerprint":
+        print(fingerprint())
+        return 0
+    if os.geteuid() != 0:
+        print("Run as root: sudo wyse-session " + " ".join(argv[1:]), file=sys.stderr)
+        return 1
+    if cmd == "poll":
+        return cmd_poll()
+    if cmd == "status":
+        return cmd_status()
+    if cmd == "stop":
+        conf, st = read_conf(), load_state()
+        finish(st, " ".join(argv[2:]) or "stopped by an admin", conf)
+        poll(conf, st)
+        save_state(st)
+        return 0
+    if cmd == "wipe":
+        if unit_active() or port_busy():
+            print("A session is running; use: sudo wyse-session stop", file=sys.stderr)
+            return 1
+        wipe(read_conf())
+        return 0
+    print(__doc__.strip(), file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

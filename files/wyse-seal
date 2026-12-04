@@ -46,6 +46,9 @@ rm -f /etc/ssh/ssh_host_*
 rm -f /var/lib/dbus/machine-id
 ln -sf /etc/machine-id /var/lib/dbus/machine-id 2>/dev/null || true
 rm -f /etc/wyse/hotspot-uuid
+# Coordinator-program identity: each clone registers with its own token
+# (setup-wyse.sh makes a new one when the box is personalised).
+rm -f /etc/wyse/coordinator.token; rm -rf /var/lib/wyse-session /run/wyse-session
 say "SSH host keys and machine-id cleared (regenerated at first boot)"
 
 # Phone trust and client data: never ship these.
@@ -115,7 +118,7 @@ journalctl --rotate >/dev/null 2>&1 || true
 journalctl --vacuum-time=1s >/dev/null 2>&1 || true
 find /var/log -type f \( -name '*.gz' -o -name '*.[0-9]' -o -name '*.old' \) -delete
 find /var/log -type f -exec truncate -s 0 {} +
-if swapon --show=NAME --noheadings | grep -qx /swap.img; then swapoff /swap.img; fi
+if grep -qx /swap.img <<<"$(swapon --show=NAME --noheadings)"; then swapoff /swap.img; fi
 rm -f /swap.img
 say "logs, apt cache and swap file removed (swap is recreated at first boot)"
 

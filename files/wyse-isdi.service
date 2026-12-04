@@ -1,0 +1,13 @@
+# ISDi for a scheduled consultation. Started and stopped by wyse-session (never enabled).
+# The access token comes from a root-only file that wyse-session writes per session.
+[Unit]
+Description=ISDi for a scheduled clinic session
+After=network-online.target tailscaled.service usbmuxd.service
+
+[Service]
+User=@CLINIC_USER@
+WorkingDirectory=~
+EnvironmentFile=/run/wyse-session/isdi.env
+ExecStart=/usr/local/bin/isdi run --no-browser --port 6200
+Restart=no
+TimeoutStopSec=20

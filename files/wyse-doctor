@@ -4,14 +4,77 @@
 #   wyse-doctor            full report
 #   wyse-doctor --brief    only problems and a one-line summary per section
 #   wyse-doctor --share    full report with addresses/serials masked, for pasting
+#   sudo wyse-doctor --update   install the newest signed setup kit (asks first; --yes doesn't)
 # shellcheck disable=SC2154  # ts_* variables are set by eval of a Python helper
 set -u
-BRIEF=0 SHARE=0
-for a; do case $a in --brief) BRIEF=1 ;; --share) SHARE=1 ;; -h|--help) sed -n 2,6p "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac; done
+BRIEF=0 SHARE=0 UPDATE=0 YES=0 FORCE=0
+for a; do case $a in --brief) BRIEF=1 ;; --share) SHARE=1 ;; --update) UPDATE=1 ;; --yes|-y) YES=1 ;; --force) FORCE=1 ;;
+  -h|--help) sed -n 2,7p "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac; done
 CONF=/etc/wyse/wyse.conf
-WIFI_IFACE=auto HOTSPOT_SSID=Wyse-Setup CLINIC_USER=clinic
+WIFI_IFACE=auto HOTSPOT_SSID=Wyse-Setup CLINIC_USER=clinic COORDINATOR_URL=
+KIT_REPO=WISPR-lab/remote-isdi-setup   # signed releases: wyse-kit.tar.gz + .sig
 # shellcheck disable=SC1090
 [[ -r $CONF ]] && . "$CONF" 2>/dev/null
+SIGNERS=/etc/wyse/kit-signers
+KIT_CACHE=/var/cache/wyse-kit/latest
+
+kit_installed() { awk '{print $1; exit}' /etc/wyse/setup-version 2>/dev/null; }
+kit_latest() {   # the newest release tag, e.g. v2026.12.04
+  curl -fsSL --max-time 15 -H 'Accept: application/vnd.github+json' \
+      "https://api.github.com/repos/$KIT_REPO/releases/latest" 2>/dev/null \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])' 2>/dev/null
+}
+newer() { [[ $1 != "$2" && $(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -1) == "$1" ]]; }   # is $1 newer than $2
+
+kit_update() {
+  ((EUID == 0)) || { echo "Run as root: sudo wyse-doctor --update"; return 1; }
+  local cur tag ver tmp dir phases log=/var/log/wyse-kit-update.log
+  cur=$(kit_installed)
+  [[ -s $SIGNERS ]] || { echo "No $SIGNERS: this kit has no update signing key. Update by copying the kit (docs/technical-guide.md, Maintenance)."; return 1; }
+  tag=$(kit_latest) || true
+  [[ -n $tag ]] || { echo "Could not reach GitHub ($KIT_REPO releases). Internet?"; return 1; }
+  ver=${tag#v}
+  [[ $ver =~ ^[0-9]{4}\.[0-9]{2}\.[0-9]{2}(\.[0-9]+)?$ ]] || { echo "Unexpected release name '$tag'"; return 1; }
+  if ! newer "$ver" "${cur:-0}"; then echo "Setup kit $cur is up to date (newest release: $ver)."; return 0; fi
+  if (exec 3<>/dev/tcp/127.0.0.1/6200) 2>/dev/null && ((!FORCE)); then
+    echo "A session is running (ISDi on port 6200). Update after it ends, or add --force."; return 1
+  fi
+  echo "Setup kit $cur -> $ver ($KIT_REPO)"
+  if ((!YES)); then read -rp "Install it now? [y/N] " a; [[ $a == [yY]* ]] || return 1; fi
+  tmp=$(mktemp -d /var/tmp/wyse-kit.XXXXXX)
+  trap 'rm -rf "$tmp"' RETURN
+  local base="https://github.com/$KIT_REPO/releases/download/$tag"
+  curl -fsSL --max-time 300 -o "$tmp/wyse-kit.tar.gz" "$base/wyse-kit.tar.gz" \
+    && curl -fsSL --max-time 60 -o "$tmp/wyse-kit.tar.gz.sig" "$base/wyse-kit.tar.gz.sig" \
+    || { echo "Download failed."; return 1; }
+  if ! ssh-keygen -Y verify -f "$SIGNERS" -I wyse-kit -n wyse-kit -s "$tmp/wyse-kit.tar.gz.sig" \
+        <"$tmp/wyse-kit.tar.gz" >"$tmp/verify.out" 2>&1; then
+    echo "SIGNATURE CHECK FAILED: not installing. ($(head -c 200 "$tmp/verify.out"))"; return 1
+  fi
+  echo "Signature OK ($(grep -o 'with [A-Z0-9-]* key [^ ]*' "$tmp/verify.out" | head -1))."
+  mkdir "$tmp/x" && tar -xzf "$tmp/wyse-kit.tar.gz" -C "$tmp/x" --no-same-owner
+  dir=$tmp/x/wyse-setup
+  grep -qx "SETUP_VERSION=$ver" "$dir/setup-wyse.sh" 2>/dev/null \
+    || { echo "The bundle's setup-wyse.sh is not version $ver: not installing."; return 1; }
+  phases=$(tr -d ' \n' <"$dir/UPDATE_PHASES" 2>/dev/null); phases=${phases:-tools,schedule}
+  [[ $phases =~ ^[a-z,]+$ ]] || phases=tools,schedule
+  rm -rf /var/backups/wyse-kit-previous; mkdir -p /var/backups
+  [[ -d /opt/wyse-setup ]] && cp -a /opt/wyse-setup /var/backups/wyse-kit-previous
+  echo "Running setup-wyse.sh --only $phases (log: $log)"
+  if bash "$dir/setup-wyse.sh" --only "$phases" --yes </dev/null >"$log" 2>&1; then
+    tail -n 12 "$log"; echo; echo "Updated to $ver."
+    mkdir -p "${KIT_CACHE%/*}"; echo "$tag $(date +%s)" >"$KIT_CACHE"
+    return 0
+  fi
+  tail -n 20 "$log"
+  echo; echo "UPDATE FAILED. Putting back $cur ..."
+  if [[ -x /var/backups/wyse-kit-previous/setup-wyse.sh ]] \
+     && bash /var/backups/wyse-kit-previous/setup-wyse.sh --only tools,schedule --yes </dev/null >>"$log" 2>&1; then
+    echo "Back on $cur. Details: $log"
+  else echo "Rollback also failed; see $log. The previous kit is in /var/backups/wyse-kit-previous"; fi
+  return 1
+}
+if ((UPDATE)); then kit_update; exit $?; fi
 ROOT=0; ((EUID == 0)) && ROOT=1
 FAILS=0 WARNS=0
 if [[ -t 1 ]]; then G=$'\e[32m' Y=$'\e[33m' R=$'\e[31m' B=$'\e[1m' N=$'\e[0m'; else G='' Y='' R='' B='' N=''; fi
@@ -30,6 +93,15 @@ printf '%swyse-doctor on %s, %s%s\n' "$B" "$(hostname)" "$(date '+%Y-%m-%d %H:%M
 section "System"
 pass "$(. /etc/os-release; echo "$PRETTY_NAME"), kernel $(uname -r), up $(uptime -p | sed 's/up //')"
 [[ -r /etc/wyse/setup-version ]] && info "setup kit $(cat /etc/wyse/setup-version)"
+if ((ROOT)); then   # newest release, checked at most every 12 hours
+  read -r ltag lts < <(cat "$KIT_CACHE" 2>/dev/null) || true
+  if [[ -z ${lts:-} ]] || (( $(date +%s) - lts > 43200 )); then
+    t=$(kit_latest) && [[ -n $t ]] && { ltag=$t; mkdir -p "${KIT_CACHE%/*}"; echo "$ltag $(date +%s)" >"$KIT_CACHE"; }
+  fi
+  if [[ -n ${ltag:-} ]] && newer "${ltag#v}" "$(kit_installed)"; then
+    warn "Setup kit ${ltag#v} is available (this box has $(kit_installed))"; fix "sudo wyse-doctor --update   (when no session is running)"
+  fi
+fi
 free_mb=$(df -Pm / | awk 'NR==2{print $4}')
 if ((free_mb < 300)); then fail "Only ${free_mb} MB free on the eMMC"; fix "sudo apt-get clean; sudo journalctl --vacuum-size=30M; sudo apt-get autoremove --purge"
 elif ((free_mb < 800)); then warn "${free_mb} MB free on the eMMC (low)"
@@ -223,6 +295,25 @@ if command -v idevice_id >/dev/null; then
     rm -f /tmp/.wd.$$
   done
   grep -qi apple <<<"$usb" && [[ -z $(timeout 10 idevice_id -l 2>/dev/null) ]] && warn "An Apple device is on USB but usbmuxd doesn't list it: replug; sudo systemctl restart usbmuxd"
+fi
+
+# ------------------------------------------------------------------ scheduled sessions
+section "Scheduled sessions"
+if [[ -z $COORDINATOR_URL ]]; then info "off (no coordinator-program configured; consultants use clinic-session)"
+elif ((ROOT)); then
+  systemctl is-active -q wyse-session.timer && pass "wyse-session timer active" \
+    || { fail "wyse-session timer not running"; fix "sudo systemctl enable --now wyse-session.timer"; }
+  [[ -s /etc/wyse/coordinator.token ]] || { fail "No coordinator token"; fix "sudo /opt/wyse-setup/setup-wyse.sh --only schedule"; }
+  ws=$(/usr/local/sbin/wyse-session status 2>/dev/null)
+  last=$(sed -n 's/^last contact: *//p' <<<"$ws")
+  case $last in
+    *"(ok)") pass "coordinator-program: last contact $last" ;;
+    *"(pending)") warn "coordinator-program: waiting for approval ($last)"; fix "Clinic boxes sheet > Boxes tab: tick 'approved' for $(hostname) (token starts $(/usr/local/sbin/wyse-session fingerprint))" ;;
+    *"(denied)") fail "coordinator-program refuses this box's token ($last)"; fix "Re-imaged? Clear token_sha256 for $(hostname) in the Boxes tab" ;;
+    "") warn "coordinator-program never reached$(sed -n 's/^last error: */: /p' <<<"$ws")" ;;
+    *) warn "coordinator-program: last contact $last" ;;
+  esac
+  info "$(grep '^session:' <<<"$ws")"
 fi
 
 # ------------------------------------------------------------------ ssh

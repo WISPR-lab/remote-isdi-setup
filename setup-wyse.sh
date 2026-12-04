@@ -11,7 +11,7 @@
 set -Eeuo pipefail
 shopt -s nullglob
 
-SETUP_VERSION=2026.11.09
+SETUP_VERSION=2026.12.04
 SRC_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 CONF_DIR=/etc/wyse
 CONF_FILE=$CONF_DIR/wyse.conf
@@ -21,7 +21,7 @@ INSTALL_COPY=/opt/wyse-setup
 BACKUP_ROOT=/var/backups/wyse-setup
 LOG=/var/log/wyse-setup.log
 NM_CONN_DIR=/etc/NetworkManager/system-connections
-ALL_PHASES=(preflight base boot users ssh apps tailscale tools portal network verify)
+ALL_PHASES=(preflight base boot users ssh apps tailscale tools schedule portal network verify)
 
 # ---------------------------------------------------------------- defaults
 # Every setting can be given as an option, an environment variable, or (on re-runs)
@@ -37,6 +37,7 @@ ISDI_SPEC=${ISDI_SPEC:-}                         # e.g. "==1.1.0"; empty = lates
 TS_AUTHKEY=${TS_AUTHKEY:-}
 TS_WAIT=${TS_WAIT:-600}
 WIFI_IFACE=${WIFI_IFACE:-}                       # empty/auto = any Wi-Fi interface
+COORDINATOR_URL=${COORDINATOR_URL-__unset__}     # web app address of the coordinator-program
 ONLY=() ; SKIP=() ; ASSUME_YES=0 ; NET_ROLLBACK_SECS=${NET_ROLLBACK_SECS:-150}
 
 usage() {
@@ -53,6 +54,8 @@ Usage: sudo $0 [options]
                            with a password; Tailscale is always allowed
   --isdi-version SPEC      pip version spec for isdi-scanner, e.g. "==1.1.0"
   --tailscale-authkey KEY  enroll without a browser (tagged, pre-approved key)
+  --coordinator-url URL    the coordinator-program's web app address (scheduled
+                           sessions); "" turns scheduled sessions off
   --only PHASES            comma separated subset of: ${ALL_PHASES[*]}
   --skip PHASES            phases to leave out
   --yes                    don't ask before the network switch
@@ -74,6 +77,7 @@ while (($#)); do
     --ssh-password-from) SSH_PASSWORD_FROM=$2; shift ;;
     --isdi-version) ISDI_SPEC=$2; shift ;;
     --tailscale-authkey) TS_AUTHKEY=$2; shift ;;
+    --coordinator-url) COORDINATOR_URL=$2; shift ;;
     --only) IFS=, read -ra ONLY <<<"$2"; shift ;;
     --skip) IFS=, read -ra SKIP <<<"$2"; shift ;;
     --yes|-y) ASSUME_YES=1 ;;
@@ -152,6 +156,7 @@ save_config() {
     printf 'WYSE_HOSTNAME=%q\nADMIN_USER=%q\nCLINIC_USER=%q\n' "$WYSE_HOSTNAME" "$ADMIN_USER" "$CLINIC_USER"
     printf 'HOTSPOT_SSID=%q\nHOTSPOT_PASSWORD=%q\nTIMEZONE=%q\n' "$HOTSPOT_SSID" "$HOTSPOT_PASSWORD" "$TIMEZONE"
     printf 'SSH_PASSWORD_FROM=%q\nISDI_SPEC=%q\nWIFI_IFACE=%q\n' "$SSH_PASSWORD_FROM" "$ISDI_SPEC" "$WIFI_IFACE"
+    printf 'COORDINATOR_URL=%q\n' "$( [[ $COORDINATOR_URL == __unset__ ]] || printf '%s' "$COORDINATOR_URL")"
   } | install_file 600 "$CONF_FILE" || true
 }
 
@@ -160,7 +165,7 @@ load_config() {
   local saved_vars
   # shellcheck disable=SC1090
   saved_vars=$(set +u; source "$CONF_FILE"; declare -p WYSE_HOSTNAME ADMIN_USER CLINIC_USER \
-     HOTSPOT_SSID HOTSPOT_PASSWORD TIMEZONE SSH_PASSWORD_FROM ISDI_SPEC WIFI_IFACE 2>/dev/null \
+     HOTSPOT_SSID HOTSPOT_PASSWORD TIMEZONE SSH_PASSWORD_FROM ISDI_SPEC WIFI_IFACE COORDINATOR_URL 2>/dev/null \
      | sed 's/^declare -[a-z-]* /SAVED_/')
   eval "$saved_vars"
   : "${WYSE_HOSTNAME:=${SAVED_WYSE_HOSTNAME:-}}" "${CLINIC_USER:=${SAVED_CLINIC_USER:-}}"
@@ -173,6 +178,7 @@ load_config() {
   # WIFI_IFACE is not taken from the saved settings: "auto" finds mlan0 or a USB adapter.
   [[ -n ${SAVED_ADMIN_USER:-} && ( -z $ADMIN_USER || $ADMIN_USER == root ) ]] && ADMIN_USER=$SAVED_ADMIN_USER
   [[ $HOTSPOT_PASSWORD == __unset__ && -n ${SAVED_HOTSPOT_PASSWORD+x} ]] && HOTSPOT_PASSWORD=$SAVED_HOTSPOT_PASSWORD
+  [[ $COORDINATOR_URL == __unset__ && -n ${SAVED_COORDINATOR_URL+x} ]] && COORDINATOR_URL=$SAVED_COORDINATOR_URL
   return 0
 }
 
@@ -218,6 +224,9 @@ phase_preflight() {
     die "--hotspot-password must be 8-63 characters, or empty for an open hotspot"
   fi
   [[ -n $WIFI_IFACE ]] || WIFI_IFACE=auto
+  [[ $COORDINATOR_URL == __unset__ ]] && COORDINATOR_URL=
+  [[ -z $COORDINATOR_URL || $COORDINATOR_URL =~ ^(https://[A-Za-z0-9.-]+|http://127\.0\.0\.1:[0-9]+)/[^[:space:]]*$ ]] \
+    || die "--coordinator-url must be an https:// address (the web app URL from the Clinic boxes sheet)"
   local w found=0
   for w in $(wifi_ifaces); do
     found=1
@@ -546,12 +555,49 @@ phase_tools() {
   install_file 644 /etc/systemd/system/wyse-firstboot.service < "$SRC_DIR/files/wyse-firstboot.service" \
     && systemctl daemon-reload || true
   install_file 755 /etc/update-motd.d/60-wyse < "$SRC_DIR/files/motd-wyse" || true
+  # Who may sign kit updates (wyse-doctor --update checks bundles against this).
+  if [[ -s $SRC_DIR/files/kit-signers ]]; then
+    install_file 644 "$CONF_DIR/kit-signers" < "$SRC_DIR/files/kit-signers" || true
+  else
+    warn "No files/kit-signers in this kit: 'wyse-doctor --update' will refuse to update"
+  fi
   # A copy of this kit on the box, so an admin can re-run it remotely.
   mkdir -p "$INSTALL_COPY"
   rsync -a --delete --exclude '.git' --exclude '__pycache__' "$SRC_DIR/" "$INSTALL_COPY/"
   chown -R root:root "$INSTALL_COPY"; chmod -R go-w "$INSTALL_COPY"
   echo "$SETUP_VERSION $(date -Is)" > "$CONF_DIR/setup-version"
   ok "clinic-session, wyse-doctor, wyse-seal; kit copied to $INSTALL_COPY (re-run: sudo $INSTALL_COPY/setup-wyse.sh)"
+}
+
+phase_schedule() {
+  step "Scheduled sessions (coordinator-program)"
+  install -m 755 "$SRC_DIR/files/wyse-session" /usr/local/sbin/wyse-session
+  sed "s/@CLINIC_USER@/$CLINIC_USER/" "$SRC_DIR/files/wyse-isdi.service" | install_file 644 /etc/systemd/system/wyse-isdi.service || true
+  install_file 644 /etc/systemd/system/wyse-session.service < "$SRC_DIR/files/wyse-session.service" || true
+  install_file 644 /etc/systemd/system/wyse-session.timer < "$SRC_DIR/files/wyse-session.timer" || true
+  systemctl daemon-reload
+  # This box's secret for the coordinator-program: made here, never leaves the box.
+  if [[ ! -s /etc/wyse/coordinator.token ]]; then
+    install -m 600 /dev/null /etc/wyse/coordinator.token
+    python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > /etc/wyse/coordinator.token
+    ok "New coordinator token for this box"
+  fi
+  if [[ -z $COORDINATOR_URL ]]; then
+    systemctl disable -q --now wyse-session.timer 2>/dev/null || true
+    say "   Scheduled sessions are off (no --coordinator-url). Consultants use clinic-session over SSH."
+    return 0
+  fi
+  systemctl enable -q --now wyse-session.timer
+  systemctl start wyse-session.service 2>/dev/null || true
+  local status; status=$(python3 -c 'import json; print(json.load(open("/var/lib/wyse-session/state.json")).get("last_status") or "")' 2>/dev/null || true)
+  case $status in
+    ok) ok "Scheduled sessions on; the coordinator-program knows this box" ;;
+    pending) ok "Scheduled sessions on"
+             say "   ${B}In the Clinic boxes sheet, Boxes tab: tick 'approved' for $WYSE_HOSTNAME${N}"
+             say "   (its token_sha256 starts with $(/usr/local/sbin/wyse-session fingerprint))" ;;
+    denied) warn "The coordinator-program refuses this box's token: this name was registered by another box (re-imaged?). Clear token_sha256 for $WYSE_HOSTNAME in the Boxes tab, then: sudo wyse-session poll" ;;
+    *) warn "Could not reach the coordinator-program yet ($(/usr/local/sbin/wyse-session status 2>/dev/null | sed -n 's/^last error: *//p')). It retries every minute; check with: sudo wyse-session status" ;;
+  esac
 }
 
 write_nm_files() {   # NetworkManager configuration; returns 0 if anything changed
@@ -821,6 +867,9 @@ say "  Setup hotspot:  $HOTSPOT_SSID   $([[ -n $HOTSPOT_PASSWORD ]] && echo "pas
 say "                  then open http://10.42.0.1 if the sign-in page doesn't pop up"
 if command -v tailscale >/dev/null && [[ $(ts_state) == Running ]]; then
   say "  Remote:         ssh $CLINIC_USER@$(ts_dns)   then run: clinic-session"
+fi
+if [[ -n ${COORDINATOR_URL:-} && $COORDINATOR_URL != __unset__ ]]; then
+  say "  Scheduled:      on (sudo wyse-session status)"
 fi
 if ((${#WARNINGS[@]})); then
   say "${Y}  Warnings:${N}"; for w in "${WARNINGS[@]}"; do say "   - $w"; done
