@@ -57,6 +57,12 @@ done
 rm -rf /var/lib/lockdown/* /tmp/* /var/tmp/* 2>/dev/null || true
 say "adb keys, iPhone pairing records, ISDi data and shell history removed"
 
+# Copies of the setup kit scp'd into home folders (the box uses /opt/wyse-setup).
+for d in /root/remote-isdi-setup* /home/*/remote-isdi-setup*; do
+  [[ -d $d && -e $d/setup-wyse.sh && $(realpath "$d") != /opt/wyse-setup ]] || continue
+  rm -rf "$d" && say "setup kit copy $d removed (the box keeps /opt/wyse-setup)"
+done
+
 # Accounts: the clinic password is set per box (setup-wyse.sh asks for a new one).
 if id "$CLINIC_USER" &>/dev/null; then usermod -p '!' "$CLINIC_USER"; say "'$CLINIC_USER' password cleared"; fi
 rm -f /root/clinic-password.txt
@@ -67,11 +73,32 @@ if ((!KEEP_TEMP)); then
 fi
 
 # Networks: the home/test Wi-Fi password should not travel to clinics.
+# Every saved Wi-Fi network except the setup hotspot, however it was added: the setup
+# page (wyse-site-*), nmcli or nmtui (a keyfile, or netplan YAML /etc/netplan/90-NM-*).
 if ((!KEEP_WIFI)); then
-  for f in /etc/NetworkManager/system-connections/wyse-site*.nmconnection; do
-    [[ -e $f ]] && rm -f "$f"
+  n=0
+  if systemctl is-active -q NetworkManager; then
+    while IFS=: read -r name uuid type; do
+      [[ $type == 802-11-wireless && $name != wyse-setup ]] || continue
+      nmcli connection delete "$uuid" >/dev/null 2>&1 && { n=$((n + 1)); say "  removed Wi-Fi '$name'"; }
+    done < <(nmcli -t -f NAME,UUID,TYPE connection show 2>/dev/null)
+  fi
+  # Files NetworkManager didn't delete (or NM not running).
+  for f in /etc/NetworkManager/system-connections/*.nmconnection; do
+    [[ -e $f && $(basename "$f") != wyse-setup.nmconnection ]] || continue
+    grep -qE '^type=(wifi|802-11-wireless)$' "$f" && rm -f "$f" && n=$((n + 1))
   done
-  say "saved Wi-Fi networks removed (clones start the setup hotspot)"
+  for f in /etc/netplan/90-NM-*.yaml; do
+    [[ -e $f ]] || continue
+    grep -q 'wifis:' "$f" && ! grep -q 'name: "\?wyse-setup"\?$' "$f" && rm -f "$f" && n=$((n + 1))
+  done
+  say "saved Wi-Fi networks removed ($n; clones start the setup hotspot)"
+  # Wi-Fi written into other netplan files (e.g. by the Ubuntu installer) also travels.
+  if left=$(grep -l 'access-points:' /etc/netplan/*.yaml 2>/dev/null) && [[ -n $left ]]; then
+    echo "wyse-seal: WARNING: Wi-Fi networks still configured in: $left" >&2
+    echo "wyse-seal: remove them (or re-run setup-wyse.sh --only network) and seal again." >&2
+    exit 1
+  fi
 fi
 rm -rf /var/lib/wyse-wifi-portal /var/backups/wyse-setup
 say "setup backups removed (they contain Wi-Fi passwords)"

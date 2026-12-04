@@ -9,11 +9,11 @@
 #   - a 15 s countdown that any key cancels.
 # Any failed check drops to a shell without touching the disk.
 #
-# It also checks the Wi-Fi card (Marvell, on SDIO) and shows the result, and after a
+# It also checks for Wi-Fi (the Marvell SDIO card, or a USB adapter) and shows the result, and after a
 # successful restore makes the restored system load the eMMC and Wi-Fi drivers at
 # boot and records the hardware check in /var/log/wyse-restore.log on the box.
 
-IMG=clinic-wyse-2026-11-10-04-img
+IMG=wyse-golden-remote-clinic-20261129-img
 COUNTDOWN=15
 MARVELL=0x02df   # SDIO vendor ID of the Wyse 3040's Wi-Fi card
 
@@ -103,6 +103,26 @@ for ((w = 0; w < 10; w++)); do
   [ "$wifi_ok" -eq 1 ] && break
   sleep 1
 done
+# No built-in card: look for a USB Wi-Fi adapter (boxes without the card use one).
+# By the tested chips' USB IDs, or by any USB network interface that is wireless.
+if [ "$wifi_ok" -eq 0 ]; then
+  usb_ids="0bda:c811 0bda:b82c 0bda:8176"   # RTL8821CU, RTL8822BU, RTL8188CUS
+  for d in /sys/bus/usb/devices/*; do
+    [ -e "$d/idVendor" ] || continue
+    id="$(cat "$d/idVendor"):$(cat "$d/idProduct")"
+    case " $usb_ids " in *" $id "*)
+      wifi_ok=1; wifi_desc="USB adapter $id ($(cat "$d/product" 2>/dev/null || echo Realtek))"; break ;;
+    esac
+  done
+fi
+if [ "$wifi_ok" -eq 0 ]; then
+  for n in /sys/class/net/*; do
+    [ -d "$n/wireless" ] || [ -d "$n/phy80211" ] || continue
+    if readlink -f "$n/device" | grep -q /usb; then
+      wifi_ok=1; wifi_desc="USB adapter $(basename "$n") (driver $(basename "$(readlink -f "$n/device/driver")"))"; break
+    fi
+  done
+fi
 rfk=$(rfkill list wlan 2>/dev/null | grep -i 'blocked: yes' | tr -s ' \t' ' ' | paste -sd, -)
 
 clear
@@ -115,10 +135,10 @@ note " Target  : /dev/$TARGET ($size)  -- EVERYTHING ON IT WILL BE ERASED"
 if [ "$wifi_ok" -eq 1 ]; then
   note " Wi-Fi   : OK, $wifi_desc${rfk:+  (rfkill: $rfk)}"
 else
-  note " Wi-Fi   : *** NO WI-FI CARD FOUND ***"
+  note " Wi-Fi   : *** NO WI-FI CARD OR USB WI-FI ADAPTER FOUND ***"
   note "           The box will work on Ethernet only; the Wyse-Setup hotspot"
-  note "           cannot start. Check BIOS (F2) > Wireless > WLAN enabled, and"
-  note "           that this unit has Wi-Fi (antenna stubs on the back)."
+  note "           cannot start. Plug in a USB Wi-Fi adapter, or check BIOS (F2)"
+  note "           > Wireless > WLAN enabled on units with the built-in card."
 fi
 note "=================================================================="
 echo
@@ -180,7 +200,7 @@ fi
 echo
 echo "=================================================================="
 echo " RESTORE FINISHED OK onto /dev/$TARGET."
-[ "$wifi_ok" -eq 1 ] || echo " REMEMBER: no Wi-Fi card was found on this box (Ethernet only)."
+[ "$wifi_ok" -eq 1 ] || echo " REMEMBER: no Wi-Fi card or USB adapter was found on this box (Ethernet only)."
 echo " REMOVE THE USB STICK. Powering off in 30 s (any key = now)."
 echo " Next boot runs wyse-firstboot (about 1 minute extra)."
 echo "=================================================================="
