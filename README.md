@@ -20,6 +20,7 @@ The script can be run again safely, and settings are remembered between runs.
 | For | Document |
 |---|---|
 | Tech consultants and admins: building boxes, golden image, sessions, troubleshooting | [docs/technical-guide.md](docs/technical-guide.md) |
+| Clinic coordinator: booking consultations so the box starts by itself, adding boxes and consultants | [docs/coordinator-guide.md](docs/coordinator-guide.md) |
 | Advocates and clients: what happens, how remote access is protected, how to tell it is happening | [docs/advocate-client-guide.md](docs/advocate-client-guide.md) |
 | Clients: turning on USB debugging / Developer Mode (with pictures), and off again | [docs/phone-setup-guide.md](docs/phone-setup-guide.md) |
 | Short version of the phone steps (also shown in PhoneView) | [docs/phone-setup-condensed.md](docs/phone-setup-condensed.md) |
@@ -33,7 +34,11 @@ files/wyse_wifi_portal.py     Wyse-Setup-NN hotspot + Wi-Fi setup page
 files/wyse-wifi-portal.service
 files/net-switch.sh           networkd → NetworkManager switch with automatic rollback
 files/clinic-session          start ISDi for a consultation, print the link
-files/wyse-doctor             health check with fixes
+files/wyse-doctor             health check with fixes; --update installs a signed kit release
+files/wyse-session(.service,.timer), wyse-isdi.service
+                              scheduled sessions: ask the coordinator-program, run ISDi, wipe
+apps-script/                  the coordinator-program (Google Apps Script) and its tests
+tools/release.sh              build, sign and publish a kit release
 files/wyse-seal               prepare a golden image (Clonezilla)
 files/wyse-firstboot(.service) new identity for a restored clone
 files/clonezilla/             auto-restore USB: wyse-autorestore.sh (copy to the stick's

@@ -276,6 +276,53 @@ phone; make sure the client does them:
 phone and when (`~/.cache/isdi/logs/phoneview-audit.jsonl`). Agree with the clinic how
 long these are kept; `isdi reset` (as `clinic`) deletes ISDi's data.
 
+### Scheduled sessions (no SSH needed)
+
+Instead of `clinic-session`, a box can start ISDi by itself for consultations booked
+in the clinic calendar. The coordinator's side (booking, approving boxes, adding
+consultants, reading the Sessions tab) is in
+[coordinator-guide.md](coordinator-guide.md).
+
+**Turn it on for a box** with the web-app address of the coordinator-program (Clinic
+boxes sheet → **Clinic boxes → Set up** shows it):
+
+```bash
+sudo /opt/wyse-setup/setup-wyse.sh --only schedule \
+     --coordinator-url https://script.google.com/macros/s/<deployment id>/exec
+```
+
+This installs `wyse-session` and its timer, and makes the box's secret
+(`/etc/wyse/coordinator.token`, root only; the sheet keeps only its SHA-256). The box
+then appears in the **Boxes** tab; the coordinator ticks **approved**. `""` as the
+URL turns scheduled sessions off again.
+
+**What the box does.** `wyse-session.timer` runs `wyse-session poll` every minute:
+
+- it asks the coordinator-program (HTTPS POST, outbound only) whether a session is
+  due, at most every 5 minutes, every minute near and during a session;
+- inside a session's window (start − 60 min to end + 60 min) it writes a fresh
+  `ISDI_ACCESS_TOKEN` to `/run/wyse-session/isdi.env`, starts `wyse-isdi.service`
+  (ISDi as `clinic` on 127.0.0.1:6200) and reports the link, which is emailed to the
+  consultants;
+- it ends the session when ISDi exits cleanly (**Close App and End Session**), at the
+  scheduled end + 60 min (also with no network), or when the consultation is cancelled.
+  A crash is restarted up to three times. An ended session is not restarted.
+- every end wipes: ISDi's data, config, temp files and logs (its app database is
+  kept), the clinic account's adb keys and pymobiledevice3 pairings, usbmuxd's iPhone
+  pairing records, and it turns off Developer options, Wireless debugging and USB
+  debugging on any authorised Android phone still plugged in.
+
+`clinic-session` still works for ad-hoc sessions; the scheduler doesn't start while
+port 6200 is in use. `wyse-seal` removes the token, so every clone registers itself.
+
+| Task | Command |
+|---|---|
+| State, last contact, running session | `sudo wyse-session status` |
+| Watch it | `journalctl -u wyse-session -f`, `journalctl -u wyse-isdi -f` |
+| End the running session now (and wipe) | `sudo wyse-session stop` |
+| The token fingerprint shown in the Boxes tab | `sudo wyse-session fingerprint` |
+| Box refused ("denied") after re-imaging | clear its `token_sha256` in the Boxes tab, then re-approve |
+
 ---
 
 ## 4. Getting a box onto a clinic's Wi-Fi (for clinic staff)
@@ -322,11 +369,22 @@ Tune the timings in `/etc/systemd/system/wyse-wifi-portal.service`
 | Health check | `wyse-doctor` (full: `sudo wyse-doctor`; for a ticket: `sudo wyse-doctor --share`) |
 | Upgrade ISDi/PhoneView | `sudo /opt/wyse-setup/setup-wyse.sh --only apps` (pin with `--isdi-version "==X.Y.Z"`) |
 | Re-apply everything | `sudo /opt/wyse-setup/setup-wyse.sh` (settings come from `/etc/wyse/wyse.conf`) |
-| Deploy a newer kit | `scp -r remote-isdi-setup admin@wyse-03:` then `sudo ./remote-isdi-setup/setup-wyse.sh` (it refreshes `/opt/wyse-setup`) |
+| Install the newest kit release | `sudo wyse-doctor --update` (when no session runs; checks the release's signature against `/etc/wyse/kit-signers`, runs the phases in `UPDATE_PHASES`, puts the old kit back if that fails). `wyse-doctor` warns when a release is available. |
+| Deploy a kit by hand (or the first time) | `scp -r remote-isdi-setup admin@wyse-03:` then `sudo ./remote-isdi-setup/setup-wyse.sh` (it refreshes `/opt/wyse-setup`) |
 | Change the `clinic` password | `sudo passwd clinic` |
 | See saved Wi-Fi | `nmcli connection show` (profiles `wyse-site*`) |
 | Add a Wi-Fi remotely (before moving a box) | `sudo nmcli connection add type wifi con-name wyse-site-2 ssid "Name" wifi-sec.key-mgmt wpa-psk wifi-sec.psk "password"` (no `ifname`, so it works on any adapter) |
 | Logs | `journalctl -u wyse-wifi-portal`, `journalctl -u NetworkManager`, `/var/log/wyse-setup.log` |
+
+**Publishing a kit release** (maintainers): bump `SETUP_VERSION` in `setup-wyse.sh`
+(`YYYY.MM.DD`, or `YYYY.MM.DD.N`), list in `UPDATE_PHASES` the phases the change needs
+(default `tools,schedule`), commit and push, then run `tools/release.sh`. It builds
+`wyse-kit.tar.gz` from git, signs it with the kit signing key, and publishes it as a
+GitHub release. The key is made once with `tools/release.sh --init-key`, which also
+writes `files/kit-signers`; boxes only trust a key that a kit they already run put
+there, so the first kit with `files/kit-signers` must be deployed by hand. Keep the
+private key (`~/.ssh/wyse-kit-signing`) safe and protected by a passphrase: anyone
+holding it can install code on every box.
 
 Security updates install automatically (unattended-upgrades) but the box never reboots
 by itself; `wyse-doctor` says when a reboot is waiting. Reboot when no session runs:
